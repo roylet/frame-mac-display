@@ -18,6 +18,20 @@ one command. Keep both on the same release.
 
 ### Mac (macOS 14 or later, Apple Silicon or Intel)
 
+**With Homebrew (easiest):** this builds the app on your Mac, so macOS doesn't block it.
+
+```bash
+brew tap roylet/tap && brew trust --tap roylet/tap
+brew install frame-display
+ln -sfn "$(brew --prefix)/opt/frame-display/Frame Display.app" /Applications/
+```
+
+Then carry on from step 3 below. After `brew upgrade frame-display`, macOS forgets the app's
+permissions. Clear them with `tccutil reset ScreenCapture io.github.roylet.frame-display` (and the
+same with `Accessibility`) and allow them again.
+
+**Or from the release download:**
+
 1. Open `Frame-Display-…-mac.dmg` and drag **Frame Display** to Applications.
 2. The app isn't notarized, so clear the download flag once:
    `xattr -dr com.apple.quarantine "/Applications/Frame Display.app"`
