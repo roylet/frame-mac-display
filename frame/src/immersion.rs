@@ -12,9 +12,10 @@
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing::{info, warn};
 
+use crate::catalog;
 use crate::gpu::{Gpu, Job, Painter, SURROUND_FRAG, SlotSize, Staged};
 use crate::layout::Placement;
 use crate::openvr::{OverlayHandle, Vr, sys::HmdMatrix34_t};
@@ -92,6 +93,129 @@ const PHOTOS: [Photo; 5] = [
         turn: 0.0,
     },
 ];
+
+// ---------------------------------------------------------------------------------------------
+// Every look: the drawn ones and built-in photos (`LOOKS`), then the downloadable photos
+// (`catalog::ENTRIES`), numbered in that order. Grouped into tabs for the menu.
+
+/// The tabs before the catalog's: the drawn looks, the built-in photos.
+const OWN_TABS: [&str; 2] = ["Drawn", "Featured"];
+
+pub fn look_count() -> usize {
+    LOOKS.len() + catalog::ENTRIES.len()
+}
+
+pub fn look_name(i: usize) -> &'static str {
+    let i = i.min(look_count() - 1);
+    LOOKS
+        .get(i)
+        .copied()
+        .unwrap_or_else(|| catalog::ENTRIES[i - LOOKS.len()].name)
+}
+
+pub fn tab_count() -> usize {
+    OWN_TABS.len() + catalog::TABS.len()
+}
+
+pub fn tab_name(t: usize) -> &'static str {
+    OWN_TABS
+        .get(t)
+        .copied()
+        .unwrap_or_else(|| catalog::TABS[(t - OWN_TABS.len()).min(catalog::TABS.len() - 1)])
+}
+
+/// The tab look `i` is in.
+pub fn look_tab(i: usize) -> usize {
+    let i = i.min(look_count() - 1);
+    if i < FIRST_PHOTO {
+        0
+    } else if i < LOOKS.len() {
+        1
+    } else {
+        OWN_TABS.len() + catalog::ENTRIES[i - LOOKS.len()].tab
+    }
+}
+
+/// The looks in tab `t`, in order.
+pub fn tab_looks(t: usize) -> Vec<usize> {
+    (0..look_count()).filter(|&i| look_tab(i) == t).collect()
+}
+
+/// The size (MB) of look `i`'s download, if it's one that isn't downloaded yet.
+pub fn download_mb(i: usize) -> Option<u32> {
+    let e = catalog::ENTRIES.get(i.checked_sub(LOOKS.len())?)?;
+    let have = downloaded().lock().ok()?.get(i - LOOKS.len()).copied()?;
+    (!have).then_some((e.bytes as f32 / 1e6).round().max(1.0) as u32)
+}
+
+/// Where downloaded photos are kept.
+fn panorama_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    std::path::PathBuf::from(home).join(".local/share/frame-mac-display/panoramas")
+}
+
+fn panorama_path(id: &str) -> std::path::PathBuf {
+    panorama_dir().join(format!("{id}.jpg"))
+}
+
+/// Which of the catalog's photos are downloaded (looked up once; kept up to date).
+fn downloaded() -> &'static std::sync::Mutex<Vec<bool>> {
+    static HAVE: std::sync::OnceLock<std::sync::Mutex<Vec<bool>>> = std::sync::OnceLock::new();
+    HAVE.get_or_init(|| {
+        // downloads cut short last time
+        if let Ok(dir) = std::fs::read_dir(panorama_dir()) {
+            for e in dir.flatten() {
+                if e.file_name().to_string_lossy().contains(".part") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        std::sync::Mutex::new(
+            catalog::ENTRIES
+                .iter()
+                .map(|e| panorama_path(e.id).exists())
+                .collect(),
+        )
+    })
+}
+
+/// Downloads catalog photo `n` (into `part`, then its own name) unless it's here already, and
+/// returns its JPEG.
+fn fetch(n: usize, part: &std::path::Path) -> Result<Vec<u8>> {
+    let e = &catalog::ENTRIES[n];
+    let path = panorama_path(e.id);
+    if !path.exists() {
+        std::fs::create_dir_all(panorama_dir())?;
+        let out = std::process::Command::new("curl")
+            .args(["-fsSL", "--retry", "2", "--connect-timeout", "15"])
+            .args(["-A", "frame-display"])
+            .arg("-o")
+            .arg(part)
+            .arg(catalog::url(e.id))
+            .output()
+            .context("curl")?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(part);
+            anyhow::bail!(
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+                    .trim()
+                    .trim_start_matches("curl: ")
+            );
+        }
+        let head = std::fs::read(part).map(|b| b.get(..2) == Some(&[0xff, 0xd8][..]))?;
+        if !head {
+            let _ = std::fs::remove_file(part);
+            anyhow::bail!("the download isn't a JPEG");
+        }
+        std::fs::rename(part, &path)?;
+        if let Ok(mut have) = downloaded().lock() {
+            have[n] = true;
+        }
+        info!("full immersion: downloaded \"{}\"", e.name);
+    }
+    Ok(std::fs::read(&path)?)
+}
 
 /// A decoded photo: width, height, RGBA.
 type Decoded = (u32, u32, Vec<u8>);
@@ -400,10 +524,14 @@ pub struct Immersion {
     /// The photo look in the painter's panorama, and its turn (the photo's own, plus where you
     /// faced when it was picked: it opens with its best view ahead of you).
     photo: Option<(usize, f32)>,
-    /// A photo being decoded (off the main loop: about a tenth of a second).
+    /// A photo being downloaded or decoded (off the main loop), and the file a download is
+    /// going into (for its progress).
     loading: Option<(usize, JoinHandle<Result<Staged>>)>,
-    /// Photo looks that couldn't be loaded (shown as `FALLBACK`; not tried again).
+    loading_part: Option<(std::path::PathBuf, u64)>,
+    /// Photo looks that couldn't be loaded (shown as `FALLBACK`): built-in ones aren't tried
+    /// again; a download is, after a while (or when picked again).
     broken: Vec<usize>,
+    failed: Option<(usize, Instant, String)>,
 }
 
 /// The painter's slot for face `k`'s window.
@@ -467,7 +595,9 @@ impl Immersion {
             stats_at: Instant::now(),
             photo: None,
             loading: None,
+            loading_part: None,
             broken: Vec::new(),
+            failed: None,
         })
     }
 
@@ -563,7 +693,7 @@ impl Immersion {
         let Some(hmd) = vr.hmd_pose_at(PREDICT_S) else {
             return Ok(());
         };
-        let look = self.photo_look(look.min(LOOKS.len() - 1), gpu, &hmd);
+        let look = self.photo_look(look.min(look_count() - 1), gpu, &hmd);
         if self.offsets_at.elapsed() > Duration::from_secs(2) {
             self.eye_offsets = vr.eye_offsets(); // the lens spacing can change
             self.offsets_at = Instant::now();
@@ -677,8 +807,8 @@ impl Immersion {
     }
 
     /// The look to draw for `look`: itself, once a photo look's picture is in the painter;
-    /// until then what's already shown (or `FALLBACK`), while it decodes in the background.
-    /// Call only while the painter isn't busy.
+    /// until then what's already shown (or `FALLBACK`), while it downloads (the first time)
+    /// and decodes in the background. Call only while the painter isn't busy.
     fn photo_look(&mut self, look: usize, gpu: &Gpu, hmd: &HmdMatrix34_t) -> usize {
         let shown = self.base_for.map_or(FALLBACK, |(l, _)| l);
         if look < FIRST_PHOTO || self.photo.is_some_and(|(l, _)| l == look) {
@@ -687,18 +817,27 @@ impl Immersion {
         if self.broken.contains(&look) {
             return FALLBACK;
         }
+        match &self.failed {
+            // a failed download: tried again after a while
+            Some((l, t, _)) if *l == look && t.elapsed() < Duration::from_secs(30) => {
+                return FALLBACK;
+            }
+            Some((l, _, _)) if *l != look => self.failed = None,
+            _ => {}
+        }
         match self.loading.take() {
             Some((l, job)) if l == look => {
                 if !job.is_finished() {
                     self.loading = Some((l, job));
                     return shown;
                 }
-                let decoded = job
+                self.loading_part = None;
+                let loaded = job
                     .join()
-                    .map_err(|_| anyhow::anyhow!("the photo decoder panicked"))
+                    .map_err(|_| anyhow::anyhow!("the photo loader panicked"))
                     .and_then(|r| r);
                 let started = Instant::now();
-                match decoded.and_then(|staged| {
+                match loaded.and_then(|staged| {
                     let size = (staged.width, staged.height);
                     self.painter.set_panorama(gpu, staged)?;
                     Ok(size)
@@ -707,44 +846,92 @@ impl Immersion {
                         // ahead of you: the forward direction is the pose's -Z column
                         let f = [-hmd.m[0][2], -hmd.m[2][2]];
                         let facing = f[0].atan2(-f[1]) / std::f32::consts::TAU;
-                        let turn = PHOTOS[look - FIRST_PHOTO].turn - facing;
-                        self.photo = Some((look, turn));
+                        let own = PHOTOS.get(look - FIRST_PHOTO).map_or(0.0, |p| p.turn);
+                        self.photo = Some((look, own - facing));
+                        self.failed = None;
                         info!(
                             "full immersion: photo \"{}\" ({w}x{h}) in {:.0} ms",
-                            LOOKS[look],
+                            look_name(look),
                             started.elapsed().as_secs_f32() * 1000.0
                         );
                         look
                     }
                     Err(e) => {
-                        warn!("full immersion: no photo for \"{}\": {e:#}", LOOKS[look]);
-                        self.broken.push(look);
+                        warn!("full immersion: no photo for \"{}\": {e:#}", look_name(look));
+                        if look < LOOKS.len() {
+                            self.broken.push(look);
+                        } else {
+                            self.failed = Some((look, Instant::now(), format!("{e:#}")));
+                        }
                         FALLBACK
                     }
                 }
             }
             // nothing (or another photo) loading: start this one (one that was loading
-            // finishes on its own and is dropped)
+            // finishes on its own: a download is kept, the picture dropped)
             _ => {
-                // decoded and staged for the GPU off the main loop (an 8K photo is 128 MB)
-                let jpeg = PHOTOS[look - FIRST_PHOTO].jpeg;
+                // downloaded (the first time), decoded and staged for the GPU off the main loop
+                // (an 8K photo is 128 MB)
                 let stager = gpu.stager();
-                let job = std::thread::spawn(move || {
-                    let (w, h, rgba) = decode(jpeg)?;
-                    stager.stage(w, h, &rgba)
-                });
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let job = if let Some(p) = PHOTOS.get(look - FIRST_PHOTO) {
+                    self.loading_part = None;
+                    let jpeg = p.jpeg;
+                    std::thread::spawn(move || {
+                        let (w, h, rgba) = decode(jpeg)?;
+                        stager.stage(w, h, &rgba)
+                    })
+                } else {
+                    let n = look - LOOKS.len();
+                    let part = panorama_dir().join(format!(
+                        "{}.jpg.part{}",
+                        catalog::ENTRIES[n].id,
+                        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ));
+                    self.loading_part = Some((part.clone(), catalog::ENTRIES[n].bytes));
+                    std::thread::spawn(move || {
+                        let jpeg = fetch(n, &part)?;
+                        let (w, h, rgba) = decode(&jpeg)?;
+                        stager.stage(w, h, &rgba)
+                    })
+                };
                 self.loading = Some((look, job));
                 shown
             }
         }
     }
 
+    /// What the menu says about the look being loaded: a download's progress, or why it
+    /// couldn't be had.
+    pub fn status(&self) -> Option<String> {
+        if let Some((l, _)) = &self.loading {
+            let name = look_name(*l);
+            if let Some((part, bytes)) = &self.loading_part {
+                let got = std::fs::metadata(part).map_or(0, |m| m.len());
+                if got > 0 || !panorama_path(catalog::ENTRIES[*l - LOOKS.len()].id).exists() {
+                    let pct = (got * 100 / (*bytes).max(1)).min(99);
+                    return Some(format!(
+                        "Downloading {name}: {pct}% of {} MB",
+                        (*bytes as f32 / 1e6).round().max(1.0)
+                    ));
+                }
+            }
+            return Some(format!("Loading {name}…"));
+        }
+        self.failed
+            .as_ref()
+            .map(|(l, _, e)| format!("Couldn't download {}: {e}", look_name(*l)))
+    }
+
     pub fn destroy(self, vr: &Vr, gpu: &Gpu) {
         for h in self.overlays.into_iter().chain(self.window_overlays) {
             vr.destroy_overlay(h);
         }
-        // a photo still loading holds GPU memory: let it finish and free it while the GPU is here
-        if let Some((_, job)) = self.loading {
+        // a photo still loading: if it's done, free it now; otherwise it finishes on its own
+        // (a download is kept) and drops its picture (the GPU outlives immersion)
+        if let Some((_, job)) = self.loading
+            && job.is_finished()
+        {
             let _ = job.join();
         }
         self.painter.destroy(gpu);

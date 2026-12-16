@@ -1816,6 +1816,8 @@ fn show(
     let mut zones_for: Option<Option<usize>> = None;
     let mut zone_serial: u64 = 0;
     let mut peek_page = false;
+    // the immersion page's tab of looks (None: the current look's)
+    let mut look_tab: Option<usize> = None;
     let mut immersion_page = false;
     // Manage zones: frames and controls on the zones (otherwise they're out of the way)
     let mut managing = false;
@@ -2497,6 +2499,7 @@ fn show(
                     MenuEvent::Tap(Hit::ImmersionPage) => {
                         (settings_page, presets_page, peek_page) = (false, false, false);
                         immersion_page = true;
+                        look_tab = None;
                         menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
                     }
                     MenuEvent::Tap(Hit::Look(i)) => {
@@ -2505,18 +2508,24 @@ fn show(
                             layouts.immersion = true;
                             immersion_failed = None;
                         }
-                        info!("immersion look: {}", crate::immersion::LOOKS[i]);
+                        info!("immersion look: {}", crate::immersion::look_name(i));
                         dirty_since.get_or_insert(Instant::now());
                     }
+                    MenuEvent::Tap(Hit::LookTab(t)) => look_tab = Some(t),
                     MenuEvent::Tap(Hit::LookPrev | Hit::LookNext) => {
-                        let n = crate::immersion::LOOKS.len();
-                        let cur = layouts.look.min(n - 1);
-                        layouts.look = if matches!(ev, MenuEvent::Tap(Hit::LookNext)) {
-                            (cur + 1) % n
+                        // through the current look's tab
+                        use crate::immersion::{look_count, look_tab as tab_of, tab_looks};
+                        let cur = layouts.look.min(look_count() - 1);
+                        let looks = tab_looks(tab_of(cur));
+                        let n = looks.len();
+                        let at = looks.iter().position(|&l| l == cur).unwrap_or(0);
+                        let next = if matches!(ev, MenuEvent::Tap(Hit::LookNext)) {
+                            (at + 1) % n
                         } else {
-                            (cur + n - 1) % n
+                            (at + n - 1) % n
                         };
-                        info!("immersion look: {}", crate::immersion::LOOKS[layouts.look]);
+                        layouts.look = looks[next];
+                        info!("immersion look: {}", crate::immersion::look_name(layouts.look));
                         dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::PeekPage) => {
@@ -2833,6 +2842,8 @@ fn show(
                 managing,
                 immersion: layouts.immersion,
                 look: layouts.look,
+                look_tab: look_tab.unwrap_or_else(|| crate::immersion::look_tab(layouts.look)),
+                immersion_status: immersion.as_ref().and_then(|im| im.status()),
                 immersion_problem: immersion_failed.clone(),
                 window_problem: None,
                 battery: bat,

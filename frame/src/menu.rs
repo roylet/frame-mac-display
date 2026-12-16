@@ -151,13 +151,17 @@ pub struct View {
     pub zones: usize,
     /// Zones are camera windows (else Room View peeks).
     pub zone_windows: bool,
-    /// The immersion page; Full immersion on; its look (index into `immersion::LOOKS`); why it
+    /// The immersion page; Full immersion on; its look (see `immersion::look_name`); why it
     /// can't be shown.
     pub immersion_page: bool,
     /// Manage zones is on.
     pub managing: bool,
     pub immersion: bool,
     pub look: usize,
+    /// The immersion page's tab of looks (`immersion::tab_name`); what's happening with the
+    /// look being loaded (a download's progress…).
+    pub look_tab: usize,
+    pub immersion_status: Option<String>,
     pub immersion_problem: Option<String>,
     pub window_problem: Option<String>,
     /// Why Room View can't be switched (Steam's debug port, the dashboard), if it can't.
@@ -205,6 +209,8 @@ pub enum Hit {
     ImmersionPage,
     ImmersionToggle,
     Look(usize),
+    /// A tab of looks on the immersion page.
+    LookTab(usize),
     LookPrev,
     LookNext,
     AddZone,
@@ -459,7 +465,7 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::ImmersionPage));
         labels.push((inner.0 + 20.0, y + 39.0, "Immersion".into(), 26.0, INK));
         let cur = if v.immersion {
-            crate::immersion::LOOKS[v.look.min(crate::immersion::LOOKS.len() - 1)]
+            crate::immersion::look_name(v.look)
         } else {
             "Off"
         };
@@ -802,7 +808,6 @@ fn immersion_page(
     hits: &mut Vec<(Rect, Hit)>,
     labels: &mut Vec<Label>,
 ) {
-    use crate::immersion::LOOKS;
     labels.push((inner.0 + 6.0, *y + 22.0, "IMMERSION".into(), 20.0, GREY));
     *y += 36.0;
     // immersion is part of a session: connect first
@@ -843,31 +848,68 @@ fn immersion_page(
     *y += ROW_H + ROW_GAP + 10.0;
     labels.push((inner.0 + 6.0, *y + 22.0, "LOOK".into(), 20.0, GREY));
     *y += 36.0;
-    // two columns of looks: the drawn ones, then the photos
-    use crate::immersion::FIRST_PHOTO;
+    // tabs: the drawn looks, the built-in photos, then the downloadable ones by kind
+    use crate::immersion::{download_mb, look_name, tab_count, tab_looks, tab_name};
+    let (per_row, tab_h, gap) = (3usize, 46.0, 8.0);
+    let tw = (inner.1 - inner.0 - gap * (per_row - 1) as f32) / per_row as f32;
+    for t in 0..tab_count() {
+        let (col, row) = (t % per_row, t / per_row);
+        let x0 = inner.0 + col as f32 * (tw + gap);
+        let ty = *y + row as f32 * (tab_h + gap);
+        let on = t == v.look_tab;
+        chips.push((x0, ty, x0 + tw, ty + tab_h, 12.0, if on { LAVENDER } else { WHITE }));
+        hits.push(((x0, ty, x0 + tw, ty + tab_h), Hit::LookTab(t)));
+        let name = text.fit(tab_name(t), 20.0, tw - 16.0);
+        let nw = text.width(&name, 20.0);
+        labels.push((x0 + tw / 2.0 - nw / 2.0, ty + 31.0, name, 20.0, INK));
+    }
+    *y += tab_count().div_ceil(per_row) as f32 * (tab_h + gap) + 8.0;
+    // the tab's looks, two columns (the ones still to download say how big they are)
     let gap = 10.0;
     let cw = (inner.1 - inner.0 - gap) / 2.0;
-    for (i, name) in LOOKS.iter().enumerate() {
-        if i == FIRST_PHOTO {
-            *y += 6.0;
-            labels.push((inner.0 + 6.0, *y + 22.0, "PHOTOS".into(), 20.0, GREY));
-            *y += 36.0;
-        }
-        let col = if i < FIRST_PHOTO { i } else { i - FIRST_PHOTO } % 2;
+    let looks = tab_looks(v.look_tab);
+    for (n, &i) in looks.iter().enumerate() {
+        let col = n % 2;
         let x0 = inner.0 + col as f32 * (cw + gap);
-        let on = v.look.min(LOOKS.len() - 1) == i;
+        let on = v.look == i;
         chips.push((x0, *y, x0 + cw, *y + ROW_H, 14.0, if on { SKY } else { WHITE }));
         hits.push(((x0, *y, x0 + cw, *y + ROW_H), Hit::Look(i)));
+        let size = download_mb(i).map(|mb| format!("{mb} MB"));
+        let sw = size.as_ref().map_or(0.0, |s| text.width(s, 16.0) + 10.0);
         labels.push((
             x0 + 18.0,
             *y + 38.0,
-            text.fit(name, 24.0, cw - 30.0),
-            24.0,
+            text.fit(look_name(i), 22.0, cw - 30.0 - sw),
+            22.0,
             INK,
         ));
-        if col == 1 || i + 1 == LOOKS.len() || i + 1 == FIRST_PHOTO {
+        if let Some(s) = size {
+            labels.push((x0 + cw - 12.0 - (sw - 10.0), *y + 36.0, s, 16.0, GREY));
+        }
+        if col == 1 || n + 1 == looks.len() {
             *y += ROW_H + ROW_GAP;
         }
+    }
+    if v.look_tab >= 2 {
+        for s in [
+            "Photos: Poly Haven (CC0). Each downloads the first",
+            "time you pick it, then it's kept on the headset.",
+        ] {
+            let s = text.fit(s, 17.0, inner.1 - inner.0 - 12.0);
+            labels.push((inner.0 + 6.0, *y + 20.0, s, 17.0, GREY));
+            *y += 24.0;
+        }
+        *y += 6.0;
+    }
+    if let Some(st) = &v.immersion_status {
+        labels.push((
+            inner.0 + 6.0,
+            *y + 22.0,
+            text.fit(st, 19.0, inner.1 - inner.0 - 12.0),
+            19.0,
+            if st.starts_with("Couldn't") { [200.0, 60.0, 70.0] } else { INK },
+        ));
+        *y += 30.0;
     }
     let mut note = |s: &str, col: [f32; 3]| {
         labels.push((
@@ -903,7 +945,6 @@ fn immersion_page(
 
 /// The immersion panel, under the menu while Full immersion is on: the look, and peek zones.
 pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
-    use crate::immersion::LOOKS;
     let w = MENU_W_PX as f32;
     let shadow = 8.0;
     let inner = (PAD, w - PAD - shadow);
@@ -923,9 +964,13 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     labels.push((inner.1 - bw / 2.0 - 8.0, y + 41.0, "›".into(), 34.0, INK));
     chips.push((inner.0 + bw + 10.0, y, inner.1 - bw - 10.0, y + ROW_H, 14.0, SKY));
     hits.push(((inner.0 + bw + 10.0, y, inner.1 - bw - 10.0, y + ROW_H), Hit::ImmersionPage));
-    let name = LOOKS[v.look.min(LOOKS.len() - 1)];
-    let nw = text.width(name, 26.0);
-    labels.push(((inner.0 + inner.1) / 2.0 - nw / 2.0, y + 39.0, name.into(), 26.0, INK));
+    let name = text.fit(
+        crate::immersion::look_name(v.look),
+        26.0,
+        inner.1 - inner.0 - 2.0 * bw - 40.0,
+    );
+    let nw = text.width(&name, 26.0);
+    labels.push(((inner.0 + inner.1) / 2.0 - nw / 2.0, y + 39.0, name, 26.0, INK));
     y += ROW_H + ROW_GAP;
     // zones
     let third = (inner.1 - inner.0 - 20.0) / 3.0;
@@ -950,6 +995,16 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     };
     labels.push((inner.0 + 6.0, y + 24.0, text.fit(&zones, 19.0, inner.1 - inner.0 - 12.0), 19.0, GREY));
     y += 30.0;
+    if let Some(st) = &v.immersion_status {
+        labels.push((
+            inner.0 + 6.0,
+            y + 24.0,
+            text.fit(st, 19.0, inner.1 - inner.0 - 12.0),
+            19.0,
+            if st.starts_with("Couldn't") { [200.0, 60.0, 70.0] } else { INK },
+        ));
+        y += 30.0;
+    }
     if let Some(p) = v.immersion_problem.as_ref().or(v.peek_problem.as_ref()) {
         labels.push((
             inner.0 + 6.0,
@@ -1463,6 +1518,8 @@ mod tests {
             managing: false,
             immersion: false,
             look: 0,
+            look_tab: 0,
+            immersion_status: None,
             immersion_problem: None,
             window_problem: None,
             peek_problem: None,
@@ -1502,7 +1559,22 @@ mod tests {
         let (_, _, hits) = render(&t, &v);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::ImmersionToggle) && has(Hit::PeekPage) && has(Hit::Back));
-        assert!((0..crate::immersion::LOOKS.len()).all(|i| has(Hit::Look(i))));
+        // every tab, and every look of the one shown
+        assert!((0..crate::immersion::tab_count()).all(|t| has(Hit::LookTab(t))));
+        assert!(crate::immersion::tab_looks(0).iter().all(|&i| has(Hit::Look(i))));
+        let mut v = view();
+        v.immersion_page = true;
+        v.look_tab = 2;
+        v.immersion_status = Some("Downloading Lilienstein: 40% of 10 MB".into());
+        let (img, h, hits) = render(&t, &v);
+        if let Ok(path) = std::env::var("MENU_PPM") {
+            // (to look at it: the immersion page, Sunsets tab)
+            let mut ppm = format!("P6\n{MENU_W_PX} {h}\n255\n").into_bytes();
+            ppm.extend(img.chunks(4).flat_map(|p| [p[0], p[1], p[2]]));
+            std::fs::write(path, ppm).unwrap();
+        }
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(crate::immersion::tab_looks(2).iter().all(|&i| has(Hit::Look(i))));
         // the panel under the menu
         let mut v = view();
         v.immersion = true;
