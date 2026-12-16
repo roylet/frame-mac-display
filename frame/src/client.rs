@@ -1816,6 +1816,8 @@ fn show(
     let mut zone_serial: u64 = 0;
     let mut peek_page = false;
     let mut immersion_page = false;
+    // Manage zones: frames and controls on the zones (otherwise they're out of the way)
+    let mut managing = false;
     // the immersion panel, under the menu while Full immersion is on
     let mut panel: Option<Menu> = None;
     // Looking at a zone (since when), looking away (since when), and Room View asked on.
@@ -2300,6 +2302,7 @@ fn show(
             let mut remove_zone = None;
             for (i, z) in zones.iter_mut().enumerate() {
                 z.set_shown(&vr, layouts.peek);
+                z.set_managing(&vr, managing && layouts.peek);
                 // the faint outline: Room View peeks only, while Room View is on (camera
                 // windows have no borders); pointing at a zone always brings it up
                 z.set_outline(
@@ -2508,7 +2511,15 @@ fn show(
                         info!("peek zones {}", if layouts.peek { "on" } else { "off" });
                         dirty_since.get_or_insert(Instant::now());
                     }
+                    MenuEvent::Tap(Hit::ManageZones) => {
+                        managing = !managing;
+                        if managing {
+                            layouts.peek = true;
+                        }
+                        info!("manage zones {}", if managing { "on" } else { "off" });
+                    }
                     MenuEvent::Tap(Hit::AddZone) => {
+                        managing = true; // place the new one
                         // zones belong to a session: start one if there's none yet
                         if layouts.active.is_none() {
                             let i = layouts.new_session();
@@ -2788,6 +2799,7 @@ fn show(
                 zone_outlines: layouts.zone_outlines,
                 zone_windows: false,
                 immersion_page,
+                managing,
                 immersion: layouts.immersion,
                 look: layouts.look,
                 immersion_problem: immersion_failed

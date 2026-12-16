@@ -155,6 +155,8 @@ pub struct View {
     /// The immersion page; Full immersion on; its look (index into `immersion::LOOKS`); why it
     /// (or your picture) can't be shown.
     pub immersion_page: bool,
+    /// Manage zones is on.
+    pub managing: bool,
     pub immersion: bool,
     pub look: usize,
     pub immersion_problem: Option<String>,
@@ -209,6 +211,8 @@ pub enum Hit {
     LookNext,
     AddZone,
     ZonesToMe,
+    /// Manage zones on/off: zones show their frames and controls only then.
+    ManageZones,
     /// The version row: install the newer release, or check again.
     Update,
     /// Disconnect while the headset is off, or not.
@@ -719,6 +723,15 @@ fn peek_page(
         v.peek,
         Hit::PeekToggle,
     );
+    row(
+        chips,
+        hits,
+        labels,
+        "Manage zones",
+        if v.managing { "On" } else { "Off" },
+        v.managing,
+        Hit::ManageZones,
+    );
     if !v.zone_windows && !v.immersion {
         row(
             chips,
@@ -774,8 +787,13 @@ fn peek_page(
     } else {
         note("Outlines show while Room View is on.", GREY);
     }
-    note("Hold the trigger on it to carry it.", GREY);
-    note("Grab a corner curve to resize; × removes it.", GREY);
+    if v.managing {
+        note("Trigger on a zone: drag it. Thumbstick: width", GREY);
+        note("and height; click it for tilt and turn.", GREY);
+        note("Pull a corner to resize; × removes it.", GREY);
+    } else {
+        note("Manage zones to move, size or remove them.", GREY);
+    }
     if v.zone_windows
         && let Some(p) = &v.window_problem
     {
@@ -912,7 +930,7 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     let third = (inner.1 - inner.0 - 20.0) / 3.0;
     let buttons: [(&str, Hit, [f32; 3]); 3] = [
         ("+ Zone", Hit::AddZone, WHITE),
-        ("Zones here", Hit::ZonesToMe, WHITE),
+        ("Manage", Hit::ManageZones, if v.managing { MINT } else { WHITE }),
         ("Exit", Hit::ImmersionToggle, PINK),
     ];
     for (i, (s, hit, fill)) in buttons.into_iter().enumerate() {
@@ -1378,6 +1396,7 @@ mod tests {
             zone_outlines: true,
             zone_windows: false,
             immersion_page: false,
+            managing: false,
             immersion: false,
             look: 0,
             immersion_problem: None,
@@ -1429,7 +1448,7 @@ mod tests {
         assert_eq!(img.len(), (MENU_W_PX * hp * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::LookPrev) && has(Hit::LookNext) && has(Hit::AddZone));
-        assert!(has(Hit::ZonesToMe) && has(Hit::ImmersionToggle) && has(Hit::ImmersionPage));
+        assert!(has(Hit::ManageZones) && has(Hit::ImmersionToggle) && has(Hit::ImmersionPage));
         // settings page
         let mut v = view();
         v.settings = true;
