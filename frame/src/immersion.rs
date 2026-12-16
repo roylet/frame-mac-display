@@ -15,14 +15,14 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tracing::{info, warn};
 
-use crate::gpu::{Gpu, Job, Painter, SURROUND_FRAG};
+use crate::gpu::{Gpu, Job, Painter, SURROUND_FRAG, Staged};
 use crate::layout::Placement;
 use crate::openvr::{OverlayHandle, Vr, sys::HmdMatrix34_t};
 
 /// Half the box's size, metres: far enough that the sky barely moves as you lean.
 const R: f32 = 10.0;
 /// Pixels per eye along a face's edge (each face's texture is twice as wide: two eyes).
-const PX: u32 = 1024;
+const PX: u32 = 2048;
 /// The holes' soft inner edge, metres.
 const FEATHER_M: f32 = 0.012;
 /// At most this many zones get holes (the shader's push constants hold four).
@@ -245,7 +245,7 @@ pub struct Immersion {
     /// faced when it was picked: it opens with its best view ahead of you).
     photo: Option<(usize, f32)>,
     /// A photo being decoded (off the main loop: about a tenth of a second).
-    loading: Option<(usize, JoinHandle<Result<Decoded>>)>,
+    loading: Option<(usize, JoinHandle<Result<Staged>>)>,
     /// Photo looks that couldn't be loaded (shown as `FALLBACK`; not tried again).
     broken: Vec<usize>,
 }
@@ -442,9 +442,10 @@ impl Immersion {
                     .map_err(|_| anyhow::anyhow!("the photo decoder panicked"))
                     .and_then(|r| r);
                 let started = Instant::now();
-                match decoded.and_then(|(w, h, rgba)| {
-                    self.painter.set_panorama(gpu, w, h, &rgba)?;
-                    Ok((w, h))
+                match decoded.and_then(|staged| {
+                    let size = (staged.width, staged.height);
+                    self.painter.set_panorama(gpu, staged)?;
+                    Ok(size)
                 }) {
                     Ok((w, h)) => {
                         // ahead of you: the forward direction is the pose's -Z column
@@ -469,8 +470,14 @@ impl Immersion {
             // nothing (or another photo) loading: start this one (one that was loading
             // finishes on its own and is dropped)
             _ => {
+                // decoded and staged for the GPU off the main loop (an 8K photo is 128 MB)
                 let jpeg = PHOTOS[look - FIRST_PHOTO].jpeg;
-                self.loading = Some((look, std::thread::spawn(move || decode(jpeg))));
+                let stager = gpu.stager();
+                let job = std::thread::spawn(move || {
+                    let (w, h, rgba) = decode(jpeg)?;
+                    stager.stage(w, h, &rgba)
+                });
+                self.loading = Some((look, job));
                 shown
             }
         }
@@ -489,6 +496,10 @@ impl Immersion {
         for h in self.overlays {
             vr.destroy_overlay(h);
         }
+        // a photo still loading holds GPU memory: let it finish and free it while the GPU is here
+        if let Some((_, job)) = self.loading {
+            let _ = job.join();
+        }
         self.painter.destroy(gpu);
         info!("full immersion: off");
     }
@@ -503,10 +514,61 @@ mod tests {
         assert_eq!(FIRST_PHOTO + PHOTOS.len(), LOOKS.len());
         for (i, p) in PHOTOS.iter().enumerate() {
             let (w, h, rgba) = decode(p.jpeg).unwrap();
-            assert_eq!((w, h), (4096, 2048), "{}", LOOKS[FIRST_PHOTO + i]);
+            assert_eq!((w, h), (8192, 4096), "{}", LOOKS[FIRST_PHOTO + i]);
             assert_eq!(rgba.len(), (w * h * 4) as usize);
             assert!(rgba.chunks(4).all(|px| px[3] == 255));
         }
+    }
+
+    /// How long the surround takes on the GPU at full size (needs Vulkan, so not run by
+    /// default): drawing the look into all six faces (when it changes) and the frequent redraw
+    /// as your head moves, the faces with a peek-zone hole. Redraws come at most every
+    /// MIN_REPAINT, so they must take well under that.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn full_size_draw_time() {
+        let gpu = Gpu::new(&[], |_| Vec::new()).unwrap();
+        let mut painter = Painter::new(&gpu, PX * 2, PX, PX, 6, SURROUND_FRAG, 240).unwrap();
+        let (w, h, rgba) = decode(PHOTOS[0].jpeg).unwrap();
+        painter.set_panorama(&gpu, gpu.stager().stage(w, h, &rgba).unwrap()).unwrap();
+        let eyes = [[-0.03, 1.6, 0.0], [0.03, 1.6, 0.0]];
+        let zone = Placement {
+            pos: [0.0, 0.8, -0.5],
+            yaw: 0.0,
+            width_m: 0.5,
+            curvature: 0.0,
+            pitch: 0.6,
+            aspect: 1.6,
+        };
+        let zv = [zone_vectors(&zone)];
+        let look = FIRST_PHOTO;
+        let mut run = |jobs: &[Job]| {
+            let t = Instant::now();
+            painter.submit(&gpu, jobs).unwrap();
+            while painter.poll(&gpu).unwrap().is_none() {
+                std::thread::yield_now();
+            }
+            t.elapsed()
+        };
+        let base: Vec<Vec<u8>> = (0..6)
+            .map(|k| push_constants([0.0, 1.6, 0.0], k, &eyes, &zv, look, 0.0, 0.0))
+            .collect();
+        let jobs: Vec<Job> = base.iter().enumerate().map(|(k, b)| Job::Base(k, b)).collect();
+        let first = run(&jobs); // with the panorama copy
+        let again = run(&jobs);
+        let out: Vec<Vec<u8>> = (0..6)
+            .map(|k| push_constants([0.0, 1.6, 0.0], k, &eyes, &zv, look, 1.0, 0.0))
+            .collect();
+        let all: Vec<Job> = out.iter().enumerate().map(|(k, o)| Job::Out(k, o)).collect();
+        let six = (0..10).map(|_| run(&all)).min().unwrap();
+        let one = (0..10).map(|_| run(&all[..1])).min().unwrap();
+        let two = (0..10).map(|_| run(&all[..2])).min().unwrap();
+        eprintln!(
+            "PX {PX}: photo into 6 faces {first:?} (first, with the copy) / {again:?}; \
+             shown faces: 6 {six:?}, 2 {two:?}, 1 {one:?}"
+        );
+        assert!(two < MIN_REPAINT, "redrawing two faces takes {two:?}");
+        std::mem::forget(gpu); // (see photo_faces_draw)
     }
 
     /// Draws every face of each photo look on the GPU (needs Vulkan, so not run by default):
@@ -521,8 +583,17 @@ mod tests {
         let eyes = [[-0.03, 0.0, 0.0], [0.03, 0.0, 0.0]];
         for (i, p) in PHOTOS.iter().enumerate() {
             let look = FIRST_PHOTO + i;
+            let t0 = Instant::now();
             let (w, h, rgba) = decode(p.jpeg).unwrap();
-            painter.set_panorama(&gpu, w, h, &rgba).unwrap();
+            let staged = gpu.stager().stage(w, h, &rgba).unwrap();
+            let t1 = Instant::now();
+            painter.set_panorama(&gpu, staged).unwrap();
+            eprintln!(
+                "{}: decoded in {:?}, uploaded in {:?}",
+                LOOKS[look],
+                t1 - t0,
+                t1.elapsed()
+            );
             let base: Vec<Vec<u8>> = (0..6)
                 .map(|k| push_constants([0.0; 3], k, &eyes, &[], look, 0.0, p.turn))
                 .collect();

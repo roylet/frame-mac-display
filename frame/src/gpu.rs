@@ -66,6 +66,108 @@ pub struct Gpu {
     ext_fd: ash::khr::external_memory_fd::Device,
 }
 
+fn find_memory_type(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    want: vk::MemoryPropertyFlags,
+) -> Result<u32> {
+    (0..props.memory_type_count)
+        .find(|&i| {
+            bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(want)
+        })
+        .ok_or_else(|| anyhow!("no memory type for bits {bits:#x} with {want:?}"))
+}
+
+/// Copies RGBA pixels into GPU-readable memory, on any thread: for an 8K photo that copy is
+/// most of the upload (tens of ms), so it's done next to the decoding, off the main loop.
+#[derive(Clone)]
+pub struct Stager {
+    device: ash::Device,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+}
+
+/// RGBA pixels in a GPU-readable buffer, and the image they're for (made here too: allocating
+/// 128 MB of GPU memory takes ~10 ms). Freed when dropped.
+pub struct Staged {
+    device: ash::Device,
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    /// Until it's handed to a painter.
+    image: Option<Target>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Stager {
+    pub fn stage(&self, width: u32, height: u32, rgba: &[u8]) -> Result<Staged> {
+        anyhow::ensure!(rgba.len() == (width * height * 4) as usize, "wrong picture size");
+        let d = &self.device;
+        unsafe {
+            let buf = d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(rgba.len() as u64)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                None,
+            )?;
+            let req = d.get_buffer_memory_requirements(buf);
+            let mem = find_memory_type(
+                &self.mem_props,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .and_then(|mt| {
+                Ok(d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mt),
+                    None,
+                )?)
+            });
+            let mem = match mem {
+                Ok(m) => m,
+                Err(e) => {
+                    d.destroy_buffer(buf, None);
+                    return Err(e);
+                }
+            };
+            let mut staged = Staged {
+                device: d.clone(),
+                buf,
+                mem,
+                image: None,
+                width,
+                height,
+            };
+            d.bind_buffer_memory(buf, mem, 0)?;
+            let p = d.map_memory(mem, 0, rgba.len() as u64, vk::MemoryMapFlags::empty())? as *mut u8;
+            std::ptr::copy_nonoverlapping(rgba.as_ptr(), p, rgba.len());
+            d.unmap_memory(mem);
+            staged.image = Some(create_image_on(
+                d,
+                &self.mem_props,
+                width,
+                height,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?);
+            Ok(staged)
+        }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_buffer(self.buf, None);
+            self.device.free_memory(self.mem, None);
+            if let Some(t) = self.image.take() {
+                self.device.destroy_image_view(t.view, None);
+                self.device.destroy_image(t.image, None);
+                self.device.free_memory(t.memory, None);
+            }
+        }
+    }
+}
+
 fn cstrings(v: &[String]) -> Vec<CString> {
     v.iter()
         .map(|s| CString::new(s.as_str()).unwrap())
@@ -160,14 +262,15 @@ impl Gpu {
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Result<u32> {
-        (0..self.mem_props.memory_type_count)
-            .find(|&i| {
-                bits & (1 << i) != 0
-                    && self.mem_props.memory_types[i as usize]
-                        .property_flags
-                        .contains(want)
-            })
-            .ok_or_else(|| anyhow!("no memory type for bits {bits:#x} with {want:?}"))
+        find_memory_type(&self.mem_props, bits, want)
+    }
+
+    /// For staging a big picture on another thread (see `Stager`).
+    pub fn stager(&self) -> Stager {
+        Stager {
+            device: self.device.clone(),
+            mem_props: self.mem_props,
+        }
     }
 
     pub fn physical_device_raw(&self) -> *mut std::ffi::c_void {
@@ -741,6 +844,10 @@ pub struct Painter {
     /// The panorama's: wraps around left to right.
     pano_sampler: vk::Sampler,
     pano: Target,
+    /// A new panorama to copy in at the start of the next drawing, and the one being copied
+    /// (kept until that drawing is done).
+    pano_pending: Option<Staged>,
+    pano_in_flight: Option<Staged>,
     dsl: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     /// Per slot: binding 0 is that slot's base.
@@ -862,6 +969,8 @@ impl Painter {
                 sampler,
                 pano_sampler,
                 pano,
+                pano_pending: None,
+                pano_in_flight: None,
                 dsl,
                 pool,
                 sets,
@@ -900,37 +1009,46 @@ impl Painter {
                 );
                 p.bases.push(base);
             }
-            p.upload_panorama(gpu, 1, 1, &[128, 128, 128, 255])?;
+            let grey = gpu.stager().stage(1, 1, &[128, 128, 128, 255])?;
+            p.set_panorama(gpu, grey)?;
             Ok(p)
         }
     }
 
-    /// The panorama every slot may sample (binding 1): `rgba` is `width` x `height` pixels,
-    /// equirectangular, sRGB-encoded like the outputs. Waits for the upload (a few ms); call it
+    /// The panorama every slot may sample (binding 1): `staged` is equirectangular RGBA,
+    /// sRGB-encoded like the outputs (stage it with `Gpu::stager`, off the main loop). It's
+    /// copied in at the start of the next `submit`, so nothing here waits for the GPU. Call it
     /// only while not `busy`.
-    pub fn set_panorama(
-        &mut self,
-        gpu: &Gpu,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> Result<()> {
+    pub fn set_panorama(&mut self, gpu: &Gpu, mut staged: Staged) -> Result<()> {
         anyhow::ensure!(self.in_flight.is_none(), "still drawing");
-        anyhow::ensure!(rgba.len() == (width * height * 4) as usize, "wrong panorama size");
-        let new = create_image(
-            gpu,
-            width,
-            height,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-        )?;
+        let new = staged
+            .image
+            .take()
+            .ok_or_else(|| anyhow!("a staged picture without its image"))?;
         let old = std::mem::replace(&mut self.pano, new);
         let d = &gpu.device;
         unsafe {
             d.destroy_image_view(old.view, None);
             d.destroy_image(old.image, None);
             d.free_memory(old.memory, None);
+            let info = [vk::DescriptorImageInfo {
+                sampler: self.pano_sampler,
+                image_view: self.pano.view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }];
+            for &set in &self.sets {
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&info)],
+                    &[],
+                );
+            }
         }
-        self.upload_panorama(gpu, width, height, rgba)
+        self.pano_pending = Some(staged);
+        Ok(())
     }
 
     /// Copy a finished output (an image `poll` handed back) to the CPU as RGBA (tests only).
@@ -997,115 +1115,59 @@ impl Painter {
         }
     }
 
-    /// Copy `rgba` into `self.pano` (just created: undefined layout) and point every slot's
-    /// binding 1 at it.
-    fn upload_panorama(&mut self, gpu: &Gpu, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    /// Records copying a pending panorama into its image, ahead of the drawing that samples it.
+    unsafe fn record_pano_copy(&mut self, gpu: &Gpu) {
+        let Some(s) = self.pano_pending.take() else {
+            return;
+        };
         let d = &gpu.device;
-        let size = rgba.len() as u64;
         unsafe {
-            let buf = d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(size)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
-                None,
-            )?;
-            let req = d.get_buffer_memory_requirements(buf);
-            let mt = gpu.memory_type(
-                req.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
-            let mem = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(mt),
-                None,
-            )?;
-            let result = (|| -> Result<()> {
-                d.bind_buffer_memory(buf, mem, 0)?;
-                let p = d.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
-                std::ptr::copy_nonoverlapping(rgba.as_ptr(), p, rgba.len());
-                d.unmap_memory(mem);
-                d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
-                d.begin_command_buffer(
-                    self.cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )?;
-                let to_dst = [vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::NONE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(self.pano.image)
-                    .subresource_range(color_range())];
-                d.cmd_pipeline_barrier2(
-                    self.cmd,
-                    &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
-                );
-                let region = vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    });
-                d.cmd_copy_buffer_to_image(
-                    self.cmd,
-                    buf,
-                    self.pano.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                );
-                let to_read = [vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .image(self.pano.image)
-                    .subresource_range(color_range())];
-                d.cmd_pipeline_barrier2(
-                    self.cmd,
-                    &vk::DependencyInfo::default().image_memory_barriers(&to_read),
-                );
-                d.end_command_buffer(self.cmd)?;
-                let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
-                d.queue_submit2(
-                    gpu.queue,
-                    &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
-                    self.fence,
-                )?;
-                d.wait_for_fences(&[self.fence], true, 5_000_000_000)?;
-                d.reset_fences(&[self.fence])?;
-                Ok(())
-            })();
-            d.destroy_buffer(buf, None);
-            d.free_memory(mem, None);
-            result?;
-            let info = [vk::DescriptorImageInfo {
-                sampler: self.pano_sampler,
-                image_view: self.pano.view,
-                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            }];
-            for &set in &self.sets {
-                d.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&info)],
-                    &[],
-                );
-            }
+            let to_dst = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::NONE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(self.pano.image)
+                .subresource_range(color_range())];
+            d.cmd_pipeline_barrier2(
+                self.cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: s.width,
+                    height: s.height,
+                    depth: 1,
+                });
+            d.cmd_copy_buffer_to_image(
+                self.cmd,
+                s.buf,
+                self.pano.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            let to_read = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image(self.pano.image)
+                .subresource_range(color_range())];
+            d.cmd_pipeline_barrier2(
+                self.cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+            );
         }
-        Ok(())
+        self.pano_in_flight = Some(s);
     }
 
     /// Drawing under way (submit waits for `poll` to hand it back).
@@ -1125,6 +1187,7 @@ impl Painter {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            self.record_pano_copy(gpu);
             for job in jobs {
                 let (slot, push, base) = match *job {
                     Job::Base(s, p) => (s, p, true),
@@ -1257,6 +1320,7 @@ impl Painter {
             return Ok(None);
         }
         unsafe { d.reset_fences(&[self.fence])? };
+        self.pano_in_flight = None; // copied
         let outs = self.in_flight.take().unwrap_or_default();
         Ok(Some(
             outs.into_iter()
@@ -1285,6 +1349,8 @@ impl Painter {
         let d = &gpu.device;
         unsafe {
             d.device_wait_idle().ok();
+            self.pano_pending = None;
+            self.pano_in_flight = None;
             let all = self
                 .slots
                 .drain(..)
@@ -1342,7 +1408,17 @@ fn create_image(
     height: u32,
     usage: vk::ImageUsageFlags,
 ) -> Result<Target> {
-    let d = &gpu.device;
+    create_image_on(&gpu.device, &gpu.mem_props, width, height, usage)
+}
+
+/// `create_image` without a `Gpu`, for other threads.
+fn create_image_on(
+    d: &ash::Device,
+    props: &vk::PhysicalDeviceMemoryProperties,
+    width: u32,
+    height: u32,
+    usage: vk::ImageUsageFlags,
+) -> Result<Target> {
     unsafe {
         let image = d.create_image(
             &vk::ImageCreateInfo::default()
@@ -1362,7 +1438,13 @@ fn create_image(
             None,
         )?;
         let req = d.get_image_memory_requirements(image);
-        let mt = gpu.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let mt = match find_memory_type(props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            Ok(mt) => mt,
+            Err(e) => {
+                d.destroy_image(image, None);
+                return Err(e);
+            }
+        };
         let memory = d.allocate_memory(
             &vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)

@@ -2291,7 +2291,9 @@ fn show(
                 }
             }
             marks.push(("screens", Instant::now()));
-            // Peek zones: the active session's, shown while peek is on.
+            // Peek zones: the active session's, shown while peek is on and the screens aren't
+            // tucked away (tucked away, they go too: no peeks, no holes, no frames).
+            let zones_on = layouts.peek && !hidden;
             if zones_for != Some(layouts.active) {
                 for z in zones.drain(..) {
                     z.destroy(&vr);
@@ -2307,9 +2309,9 @@ fn show(
             }
             let mut remove_zone = None;
             for (i, z) in zones.iter_mut().enumerate() {
-                z.set_shown(&vr, layouts.peek);
-                z.set_managing(&vr, managing && layouts.peek);
-                if !layouts.peek {
+                z.set_shown(&vr, zones_on);
+                z.set_managing(&vr, managing && zones_on);
+                if !zones_on {
                     continue;
                 }
                 match z.handle(&vr, frame_dt) {
@@ -2365,7 +2367,7 @@ fn show(
                 }
             }
             if let Some(im) = immersion.as_mut() {
-                let places: Vec<_> = if layouts.peek {
+                let places: Vec<_> = if zones_on {
                     zones.iter().map(|z| z.place).collect()
                 } else {
                     Vec::new()
@@ -2388,7 +2390,7 @@ fn show(
             // Looking at a zone for a moment turns Room View on; looking away for a moment
             // turns it off (only if a peek turned it on). The dashboard being open doesn't
             // matter: on the Frame it's open whenever you use desktop windows.
-            let looking = layouts.peek
+            let looking = zones_on
                 && immersion.is_none()
                 && !zones.is_empty()
                 && vr.hmd_pose().is_some_and(|h| {
