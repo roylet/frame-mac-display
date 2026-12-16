@@ -1815,6 +1815,9 @@ fn show(
     let mut zones_for: Option<Option<usize>> = None;
     let mut zone_serial: u64 = 0;
     let mut peek_page = false;
+    let mut immersion_page = false;
+    // the immersion panel, under the menu while Full immersion is on
+    let mut panel: Option<Menu> = None;
     // Looking at a zone (since when), looking away (since when), and Room View asked on.
     let (mut look_since, mut away_since) = (None::<Instant>, None::<Instant>);
     let mut peeking = false;
@@ -2354,7 +2357,7 @@ fn show(
             if let Some(im) = immersion.as_mut() {
                 let places: Vec<_> = zones.iter().map(|z| z.place).collect();
                 if let Err(e) =
-                    im.tick(&vr, &gpu, &places, crate::art::dark(), layouts.surround_picture)
+                    im.tick(&vr, &gpu, &places, layouts.look)
                 {
                     warn!("full immersion: {e:#}");
                     immersion_failed = Some(format!("{e:#}"));
@@ -2425,7 +2428,22 @@ fn show(
                 }
                 _ => {}
             }
-            for ev in menu.handle(&vr) {
+            // the panel comes and goes with Full immersion
+            if layouts.immersion && layouts.peek && panel.is_none() {
+                match Menu::new_panel(&vr, &menu) {
+                    Ok(p) => panel = Some(p),
+                    Err(e) => warn!("immersion panel: {e:#}"),
+                }
+            } else if !(layouts.immersion && layouts.peek)
+                && let Some(p) = panel.take()
+            {
+                p.destroy(&vr);
+            }
+            let mut menu_events = menu.handle(&vr);
+            if let Some(p) = panel.as_mut() {
+                menu_events.extend(p.handle(&vr));
+            }
+            for ev in menu_events {
                 match ev {
                     MenuEvent::Moved => {
                         layouts.menu = Some(menu.place);
@@ -2437,6 +2455,33 @@ fn show(
                         settings_page = false;
                         presets_page = false;
                         peek_page = false;
+                        immersion_page = false;
+                    }
+                    MenuEvent::Tap(Hit::ImmersionPage) => {
+                        (settings_page, presets_page, peek_page) = (false, false, false);
+                        immersion_page = true;
+                        menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
+                    }
+                    MenuEvent::Tap(Hit::Look(i)) => {
+                        layouts.look = i;
+                        if !layouts.immersion {
+                            layouts.immersion = true;
+                            layouts.peek = true;
+                            immersion_failed = None;
+                        }
+                        info!("immersion look: {}", crate::immersion::LOOKS[i]);
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::LookPrev | Hit::LookNext) => {
+                        let n = crate::immersion::LOOKS.len();
+                        let cur = layouts.look.min(n - 1);
+                        layouts.look = if matches!(ev, MenuEvent::Tap(Hit::LookNext)) {
+                            (cur + 1) % n
+                        } else {
+                            (cur + n - 1) % n
+                        };
+                        info!("immersion look: {}", crate::immersion::LOOKS[layouts.look]);
+                        dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
                     MenuEvent::Tap(Hit::ImmersionToggle) => {
@@ -2446,10 +2491,6 @@ fn show(
                             immersion_failed = None; // try again
                         }
                         info!("full immersion {}", if layouts.immersion { "on" } else { "off" });
-                        dirty_since.get_or_insert(Instant::now());
-                    }
-                    MenuEvent::Tap(Hit::SurroundToggle) => {
-                        layouts.surround_picture = !layouts.surround_picture;
                         dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::OutlinesToggle) => {
@@ -2740,9 +2781,10 @@ fn show(
                 off_when_removed: layouts.off_when_removed,
                 zone_outlines: layouts.zone_outlines,
                 zone_windows: false,
+                immersion_page,
                 immersion: layouts.immersion,
-                surround_picture: layouts.surround_picture,
-                surround_problem: immersion_failed
+                look: layouts.look,
+                immersion_problem: immersion_failed
                     .clone()
                     .or_else(|| immersion.as_ref().and_then(|i| i.problem())),
                 window_problem: None,
@@ -2787,6 +2829,10 @@ fn show(
                 },
             };
             menu.update(&vr, &view);
+            if let Some(p) = panel.as_mut() {
+                p.update(&vr, &view);
+                p.follow(&vr, &menu);
+            }
             let busy = menu.dragging()
                 || group.is_some()
                 || icon_drag.is_some()
@@ -2795,6 +2841,7 @@ fn show(
                     .iter()
                     .any(|s| s.drag.is_some() || s.group_device.is_some());
             let on_ours = vr.is_hover_target(menu.overlay)
+                || panel.as_ref().is_some_and(|p| vr.is_hover_target(p.overlay))
                 || vr.is_hover_target(stash)
                 || zones.iter().any(|z| z.hovered(&vr))
                 || screens
@@ -2915,6 +2962,9 @@ fn show(
     room_view.stop();
     layouts.menu = Some(menu.place);
     menu.destroy(&vr);
+    if let Some(p) = panel.take() {
+        p.destroy(&vr);
+    }
     if dirty_since.is_some() {
         layouts.save();
     }

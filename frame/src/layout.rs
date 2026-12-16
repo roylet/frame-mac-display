@@ -557,10 +557,10 @@ pub struct Layouts {
     /// peek zones, which become windows to the real desk (immersion.rs).
     #[serde(default)]
     pub immersion: bool,
-    /// Full immersion shows your own 360° picture (~/Pictures/frame-surround.jpg) instead of
-    /// the sky.
+    /// Full immersion's look: an index into `immersion::LOOKS` (the last is your own 360°
+    /// picture, ~/Pictures/frame-surround.jpg).
     #[serde(default)]
-    pub surround_picture: bool,
+    pub look: usize,
 }
 
 fn yes() -> bool {
@@ -607,7 +607,7 @@ impl Default for Layouts {
             off_when_removed: true,
             zone_peek: false,
             immersion: false,
-            surround_picture: false,
+            look: 0,
         }
     }
 }

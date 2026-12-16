@@ -33,6 +33,21 @@ const EYE_EPS_M: f32 = 0.0015;
 const MIN_REPAINT: Duration = Duration::from_millis(22);
 /// Moving this far from the box's centre moves the box.
 const RECENTRE_M: f32 = 1.0;
+/// The looks, in the order the menu shows them (the shader's numbering: keep in step with
+/// surround.frag). The last is your own picture.
+pub const LOOKS: [&str; 10] = [
+    "Night sky",
+    "Daylight",
+    "Sunset",
+    "Aurora",
+    "Deep space",
+    "Synthwave",
+    "Ocean",
+    "Studio",
+    "Void",
+    "My picture",
+];
+pub const PICTURE: usize = LOOKS.len() - 1;
 /// Where your own picture goes.
 pub const PICTURE_NAMES: [&str; 3] = ["frame-surround.jpg", "frame-surround.jpeg", "frame-surround.png"];
 /// Pictures are scaled down to this width (equirectangular: height is half).
@@ -122,7 +137,7 @@ pub struct Immersion {
     centre: V3,
     shown: bool,
     /// What the faces were last drawn for.
-    drawn_for: Option<(Vec<[V3; 3]>, bool, bool)>,
+    drawn_for: Option<(Vec<[V3; 3]>, usize, bool)>,
     drawn_eyes: [V3; 2],
     hole_faces: [bool; 6],
     painted_at: Instant,
@@ -250,9 +265,10 @@ impl Immersion {
         vr: &Vr,
         gpu: &Gpu,
         zones: &[Placement],
-        dark: bool,
-        use_picture: bool,
+        look: usize,
     ) -> Result<()> {
+        let look = look.min(PICTURE);
+        let use_picture = look == PICTURE;
         self.check_picture(gpu, use_picture);
         if !use_picture {
             self.problem = None;
@@ -280,7 +296,9 @@ impl Immersion {
             self.warned_zones = true;
         }
         let zv: Vec<[V3; 3]> = zones.iter().take(MAX_ZONES).map(zone_vectors).collect();
-        let key = (zv.clone(), dark, picture);
+        // no picture yet (or it failed): night sky meanwhile
+        let look = if use_picture && !picture { 0 } else { look };
+        let key = (zv.clone(), look, picture);
         if self.drawn_for.as_ref() != Some(&key) {
             all = true;
         }
@@ -317,7 +335,7 @@ impl Immersion {
         }
         let pushes: Vec<Vec<u8>> = faces
             .iter()
-            .map(|&k| self.push(k, &eyes, &zv, dark, picture))
+            .map(|&k| self.push(k, &eyes, &zv, look))
             .collect();
         let jobs: Vec<(usize, &[u8])> = faces
             .iter()
@@ -341,7 +359,7 @@ impl Immersion {
         Ok(())
     }
 
-    fn push(&self, k: usize, eyes: &[V3; 2], zv: &[[V3; 3]], dark: bool, picture: bool) -> Vec<u8> {
+    fn push(&self, k: usize, eyes: &[V3; 2], zv: &[[V3; 3]], look: usize) -> Vec<u8> {
         let (off, x, y, _) = face_axes(k);
         let fc = add(self.centre, off);
         let mut f = [0f32; 60];
@@ -351,8 +369,8 @@ impl Immersion {
         };
         put(0, fc, zv.len() as f32);
         put(1, scale(x, R), FEATHER_M);
-        put(2, scale(y, R), if dark { 1.0 } else { 0.0 });
-        put(3, eyes[0], if picture { 1.0 } else { 0.0 });
+        put(2, scale(y, R), look as f32);
+        put(3, eyes[0], 0.0);
         put(4, eyes[1], 0.0);
         put(5, self.centre, 0.0);
         for (i, z) in zv.iter().enumerate() {
