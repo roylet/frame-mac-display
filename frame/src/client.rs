@@ -2070,6 +2070,8 @@ fn show(
             }
             marks.push(("events", Instant::now()));
             let mut arrange = false;
+            // the arrange button (screen bar or menu): everything around you, facing you
+            let mut reset_all = false;
             for i in 0..screens.len() {
                 screens[i].check_stuck(&ctl);
                 let action = screens[i].handle_input(&vr, &ctl);
@@ -2129,15 +2131,7 @@ fn show(
                     let _ = ctl.send(ClientMsg::AddDisplay);
                 }
                 if action == Action::Reset {
-                    // back to the preset: the one set, else the last one picked
-                    let p = layouts
-                        .preset
-                        .or(layouts.last_preset)
-                        .unwrap_or(layout::Preset::Wrap);
-                    layouts.preset = Some(p);
-                    layouts.last_preset = Some(p);
-                    info!("screens reset to {p:?}");
-                    arrange = true;
+                    reset_all = true;
                 }
                 if action == Action::Rotate
                     && rotate_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(4))
@@ -2689,6 +2683,7 @@ fn show(
                         }
                     }
                     MenuEvent::Tap(Hit::Recenter) => bring = true,
+                    MenuEvent::Tap(Hit::Arrange) => reset_all = true,
                     MenuEvent::Tap(Hit::Close) => {
                         info!("closed from the menu");
                         return Ok(());
@@ -2919,6 +2914,29 @@ fn show(
                 menu_placed = true;
                 menu.place = Menu::default_place(Some(&h));
                 let _ = vr.set_transform(menu.overlay, &menu.place.transform());
+            }
+            if reset_all {
+                // The screens back to the preset (the one set, else the last one picked), the
+                // main screen straight ahead; the peek zones and the menu in front of you.
+                let p = layouts
+                    .preset
+                    .or(layouts.last_preset)
+                    .unwrap_or(layout::Preset::Wrap);
+                layouts.preset = Some(p);
+                layouts.last_preset = Some(p);
+                bring = true; // also brings tucked-away screens back
+                let hmd = vr.hmd_pose();
+                for (i, z) in zones.iter_mut().enumerate() {
+                    z.set_place(&vr, peek::new_zone(hmd.as_ref(), i));
+                    if let Some(l) = layouts.zones.get_mut(i) {
+                        *l = z.place;
+                    }
+                }
+                menu.place = Menu::default_place(hmd.as_ref());
+                let _ = vr.set_transform(menu.overlay, &menu.place.transform());
+                layouts.menu = Some(menu.place);
+                dirty_since.get_or_insert(Instant::now());
+                info!("everything arranged around you ({p:?})");
             }
             if bring {
                 bring = false;

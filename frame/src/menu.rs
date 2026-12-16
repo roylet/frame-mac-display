@@ -185,6 +185,9 @@ pub enum Hit {
     Delete(usize),
     /// Bring every screen back around you (when they're lost or far away).
     Recenter,
+    /// Arrange everything around you: the screens by the preset (the main one straight ahead),
+    /// the peek zones and this menu, all facing you. Same as the screen bar's reset button.
+    Arrange,
     Main,
     /// Open the settings page / back to the main page.
     Settings,
@@ -524,16 +527,18 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         }
         let bh = 74.0;
         if matches!(v.conn, Conn::Connected(_)) {
-            chips.push((inner.0, y, inner.1, y + bh, 20.0, SKY));
-            hits.push(((inner.0, y, inner.1, y + bh), Hit::Recenter));
-            let rw = text.width("Bring screens to me", 30.0);
-            labels.push((
-                (inner.0 + inner.1) / 2.0 - rw / 2.0,
-                y + 48.0,
-                "Bring screens to me".into(),
-                30.0,
-                INK,
-            ));
+            // two quick buttons: bring the screens back as they are, or arrange everything
+            let mid = inner.0 + (inner.1 - inner.0) * 0.6;
+            for (x0, x1, s, hit) in [
+                (inner.0, mid - 6.0, "Bring screens to me", Hit::Recenter),
+                (mid + 6.0, inner.1, "Arrange", Hit::Arrange),
+            ] {
+                chips.push((x0, y, x1, y + bh, 20.0, SKY));
+                hits.push(((x0, y, x1, y + bh), hit));
+                let s = text.fit(s, 26.0, x1 - x0 - 24.0);
+                let rw = text.width(&s, 26.0);
+                labels.push(((x0 + x1) / 2.0 - rw / 2.0, y + 46.0, s, 26.0, INK));
+            }
             y += bh + 14.0;
         }
         // Connect / Disconnect, and beside it × to turn the app off
@@ -1536,6 +1541,7 @@ mod tests {
         assert_eq!(img.len(), (MENU_W_PX * h * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::NewSession) && has(Hit::Recenter));
+        assert!(has(Hit::Arrange));
         assert!(has(Hit::Close) && has(Hit::ImmersionPage) && !has(Hit::PeekPage));
         assert!(has(Hit::Host("Studio".into())) && has(Hit::Session(0)));
         assert!(has(Hit::Delete(0)), "other sessions can be deleted");
