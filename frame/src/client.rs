@@ -1692,8 +1692,9 @@ struct GroupDrag {
     yaw0: f32,
     /// Every screen's placement at the start, by layout key.
     start: HashMap<String, Placement>,
-    /// The peek zones' placements at the start (they move with the screens).
+    /// The peek zones' and the menu's placements at the start (they move with the screens).
     zones0: Vec<Placement>,
+    menu0: Placement,
     /// Fine re-align with the thumbstick: once used, the hand no longer moves things (its
     /// shake would undo the nudges); everything is its start plus this offset.
     nudge: [f32; 3],
@@ -2087,6 +2088,7 @@ fn show(
                         yaw0: controller_yaw(&c),
                         start: screens.iter().map(|s| (s.key.clone(), s.place)).collect(),
                         zones0: zones.iter().map(|z| z.place).collect(),
+                        menu0: menu.place,
                         nudge: [0.0; 3],
                         stick: false,
                         facing: [yaw.sin(), yaw.cos()],
@@ -2098,10 +2100,11 @@ fn show(
                     && let Some(g) = group.take()
                 {
                     if g.moved || g.stick {
-                        // the zones moved along: save them too
+                        // the zones and the menu moved along: save them too
                         for (l, z) in layouts.zones.iter_mut().zip(&zones) {
                             *l = z.place;
                         }
+                        layouts.menu = Some(menu.place);
                     }
                     if !g.moved && !g.stick && g.t0.elapsed() < Duration::from_millis(450) {
                         // A tap. Two quick taps: tidy everything into a row.
@@ -2289,6 +2292,16 @@ fn show(
                     p.yaw = p0.yaw + dyaw;
                     z.set_place(&vr, p);
                 }
+                // the menu too (the immersion panel follows the menu)
+                let p0 = g.menu0;
+                let rel = [0, 1, 2].map(|i| p0.pos[i] - g.c0[i]);
+                menu.place.pos = [
+                    now[0] + rel[0] * cs + rel[2] * sn,
+                    now[1] + rel[1],
+                    now[2] - rel[0] * sn + rel[2] * cs,
+                ];
+                menu.place.yaw = p0.yaw + dyaw;
+                let _ = vr.set_transform(menu.overlay, &menu.place.transform());
             }
             marks.push(("screens", Instant::now()));
             // Peek zones: the active session's, shown while peek is on and the screens aren't

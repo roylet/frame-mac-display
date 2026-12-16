@@ -859,14 +859,27 @@ pub struct Painter {
     fence: vk::Fence,
     /// Per slot: its ring of images and the next one to draw into.
     slots: Vec<(Vec<Target>, usize)>,
+    /// Per slot: how many times its base was drawn; and per ring image, the base drawing it
+    /// holds and where its holes are (set by `Patch`), so a patch redraws only those.
+    base_gen: Vec<u64>,
+    held: Vec<Vec<Option<Held>>>,
     bases: Vec<Target>,
-    base_px: u32,
+    sizes: Vec<SlotSize>,
     /// Drawing under way: the (slot, image) pairs it ends with.
     in_flight: Option<Vec<(usize, vk::Image)>>,
     push_size: u32,
+}
+
+/// A painter slot's size: its outputs' width and height, its base's side (pixels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotSize {
     pub width: u32,
     pub height: u32,
+    pub base_px: u32,
 }
+
+/// A ring image's content: the base drawing it was made from, and its holes' rectangles.
+type Held = (u64, Vec<[u32; 4]>);
 
 /// Images per slot: the compositor may still be reading the last one while the next is drawn.
 const PAINT_RING: usize = 3;
@@ -875,18 +888,19 @@ const PAINT_RING: usize = 3;
 pub enum Job<'a> {
     Base(usize, &'a [u8]),
     Out(usize, &'a [u8]),
+    /// Like `Out`, for a drawing that differs from its base only inside these rectangles
+    /// (x, y, width, height in output pixels: the holes). Each ring image remembers its
+    /// holes, so when it's reused for the same base only its old and new holes are redrawn:
+    /// far cheaper than `Out` when the holes are small. (Otherwise it's drawn whole.)
+    Patch(usize, &'a [u8], &'a [[u32; 4]]),
+    /// Like `Out`, then these rectangles (x, y, width, height) are cleared to transparent.
+    Cut(usize, &'a [u8], &'a [[u32; 4]]),
 }
 
 impl Painter {
-    pub fn new(
-        gpu: &Gpu,
-        width: u32,
-        height: u32,
-        base_px: u32,
-        slots: usize,
-        frag: &[u8],
-        push_size: u32,
-    ) -> Result<Self> {
+    /// `sizes`: per slot, its outputs' width and height and its base's side (pixels).
+    pub fn new(gpu: &Gpu, slot_sizes: &[SlotSize], frag: &[u8], push_size: u32) -> Result<Self> {
+        let slots = slot_sizes.len();
         let d = &gpu.device;
         unsafe {
             let sampler = d.create_sampler(
@@ -971,6 +985,8 @@ impl Painter {
                 pano,
                 pano_pending: None,
                 pano_in_flight: None,
+                base_gen: Vec::new(),
+                held: Vec::new(),
                 dsl,
                 pool,
                 sets,
@@ -981,18 +997,18 @@ impl Painter {
                 fence,
                 slots: Vec::new(),
                 bases: Vec::new(),
-                base_px,
+                sizes: slot_sizes.to_vec(),
                 in_flight: None,
                 push_size,
-                width,
-                height,
             };
-            for k in 0..slots {
+            for (k, &SlotSize { width, height, base_px }) in slot_sizes.iter().enumerate() {
                 let mut ring = Vec::new();
                 for _ in 0..PAINT_RING {
                     ring.push(create_target(gpu, width, height)?);
                 }
                 p.slots.push((ring, 0));
+                p.base_gen.push(0);
+                p.held.push(vec![None; PAINT_RING]);
                 let base = create_target(gpu, base_px, base_px)?;
                 let info = [vk::DescriptorImageInfo {
                     sampler: p.sampler,
@@ -1056,7 +1072,13 @@ impl Painter {
     pub fn read_back(&self, gpu: &Gpu, image: u64) -> Result<Vec<u8>> {
         anyhow::ensure!(self.in_flight.is_none(), "still drawing");
         let d = &gpu.device;
-        let size = (self.width * self.height * 4) as u64;
+        let slot = self
+            .slots
+            .iter()
+            .position(|(ring, _)| ring.iter().any(|t| t.image.as_raw() == image))
+            .ok_or_else(|| anyhow!("not one of this painter's images"))?;
+        let SlotSize { width, height, .. } = self.sizes[slot];
+        let size = (width * height * 4) as u64;
         unsafe {
             let buf = d.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -1086,8 +1108,8 @@ impl Painter {
                     layer_count: 1,
                 })
                 .image_extent(vk::Extent3D {
-                    width: self.width,
-                    height: self.height,
+                    width,
+                    height,
                     depth: 1,
                 });
             d.cmd_copy_image_to_buffer(
@@ -1189,19 +1211,35 @@ impl Painter {
             )?;
             self.record_pano_copy(gpu);
             for job in jobs {
-                let (slot, push, base) = match *job {
-                    Job::Base(s, p) => (s, p, true),
-                    Job::Out(s, p) => (s, p, false),
+                let (slot, push, base, patch, cut) = match *job {
+                    Job::Base(s, p) => (s, p, true, None, None),
+                    Job::Out(s, p) => (s, p, false, None, None),
+                    Job::Patch(s, p, r) => (s, p, false, Some(r), None),
+                    Job::Cut(s, p, r) => (s, p, false, None, Some(r)),
                 };
                 anyhow::ensure!(push.len() as u32 <= self.push_size, "push constants too big");
+                // what to draw: everything, or (a patch onto an image that already holds this
+                // base) only where its old holes were and its new ones are
+                let mut scissors: Option<Vec<[u32; 4]>> = None;
                 let (target, w, h) = if base {
-                    (&self.bases[slot], self.base_px, self.base_px)
+                    self.base_gen[slot] += 1;
+                    let b = self.sizes[slot].base_px;
+                    (&self.bases[slot], b, b)
                 } else {
+                    let drawn = self.base_gen[slot];
                     let (ring, next) = &mut self.slots[slot];
-                    let t = &ring[*next];
+                    let i = *next;
                     *next = (*next + 1) % ring.len();
+                    let held = &mut self.held[slot][i];
+                    if let (Some(new), Some((g, old))) = (patch, held.as_ref())
+                        && *g == drawn
+                    {
+                        scissors = Some(old.iter().chain(new.iter()).copied().collect());
+                    }
+                    *held = patch.map(|r| (drawn, r.to_vec()));
+                    let t = &ring[i];
                     outs.push((slot, t.image));
-                    (t, self.width, self.height)
+                    (t, self.sizes[slot].width, self.sizes[slot].height)
                 };
                 let (image, view) = (target.image, target.view);
                 let area = vk::Rect2D {
@@ -1213,10 +1251,18 @@ impl Painter {
                 };
                 let to_att = [vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
                     .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .dst_access_mask(
+                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .old_layout(if scissors.is_some() {
+                        // keep what it holds: only the scissored parts change
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    })
                     .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .image(image)
                     .subresource_range(color_range())];
@@ -1224,50 +1270,127 @@ impl Painter {
                     self.cmd,
                     &vk::DependencyInfo::default().image_memory_barriers(&to_att),
                 );
+                // the areas drawn, each its own pass with that render area: a tiled GPU then
+                // loads and stores only those tiles, not the whole 2048x4096 image
+                let areas: Vec<vk::Rect2D> = match &scissors {
+                    None => vec![area],
+                    Some(rects) => rects
+                        .iter()
+                        .filter_map(|&[x, y, rw, rh]| {
+                            let (x, y) = (x.min(w), y.min(h));
+                            let (rw, rh) = (rw.min(w - x), rh.min(h - y));
+                            (rw > 0 && rh > 0).then_some(vk::Rect2D {
+                                offset: vk::Offset2D {
+                                    x: x as i32,
+                                    y: y as i32,
+                                },
+                                extent: vk::Extent2D {
+                                    width: rw,
+                                    height: rh,
+                                },
+                            })
+                        })
+                        .collect(),
+                };
                 let att = [vk::RenderingAttachmentInfo::default()
                     .image_view(view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .load_op(if scissors.is_some() {
+                        vk::AttachmentLoadOp::LOAD
+                    } else {
+                        vk::AttachmentLoadOp::DONT_CARE
+                    })
                     .store_op(vk::AttachmentStoreOp::STORE)];
-                d.cmd_begin_rendering(
-                    self.cmd,
-                    &vk::RenderingInfo::default()
-                        .render_area(area)
-                        .layer_count(1)
-                        .color_attachments(&att),
-                );
-                d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-                d.cmd_set_viewport(
-                    self.cmd,
-                    0,
-                    &[vk::Viewport {
-                        x: 0.0,
-                        y: 0.0,
-                        width: w as f32,
-                        height: h as f32,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    }],
-                );
-                d.cmd_set_scissor(self.cmd, 0, &[area]);
-                // (a base drawing doesn't sample: the shader's mode skips it)
-                d.cmd_bind_descriptor_sets(
-                    self.cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.layout,
-                    0,
-                    &[self.sets[slot]],
-                    &[],
-                );
-                d.cmd_push_constants(
-                    self.cmd,
-                    self.layout,
-                    vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    push,
-                );
-                d.cmd_draw(self.cmd, 3, 1, 0, 0);
-                d.cmd_end_rendering(self.cmd);
+                for (n, a) in areas.iter().enumerate() {
+                    if n > 0 {
+                        // overlapping areas: the last pass's writes before this one's loads
+                        let between = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                            .dst_access_mask(
+                                vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                                    | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            )];
+                        d.cmd_pipeline_barrier2(
+                            self.cmd,
+                            &vk::DependencyInfo::default().memory_barriers(&between),
+                        );
+                    }
+                    d.cmd_begin_rendering(
+                        self.cmd,
+                        &vk::RenderingInfo::default()
+                            .render_area(*a)
+                            .layer_count(1)
+                            .color_attachments(&att),
+                    );
+                    d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+                    d.cmd_set_viewport(
+                        self.cmd,
+                        0,
+                        &[vk::Viewport {
+                            x: 0.0,
+                            y: 0.0,
+                            width: w as f32,
+                            height: h as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        }],
+                    );
+                    d.cmd_set_scissor(self.cmd, 0, &[*a]);
+                    // (a base drawing doesn't sample: the shader's mode skips it)
+                    d.cmd_bind_descriptor_sets(
+                        self.cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.layout,
+                        0,
+                        &[self.sets[slot]],
+                        &[],
+                    );
+                    d.cmd_push_constants(
+                        self.cmd,
+                        self.layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        push,
+                    );
+                    d.cmd_draw(self.cmd, 3, 1, 0, 0);
+                    if let Some(rects) = cut {
+                        let clear: Vec<vk::ClearRect> = rects
+                            .iter()
+                            .filter(|r| r[2] > 0 && r[3] > 0)
+                            .map(|&[x, y, rw, rh]| vk::ClearRect {
+                                rect: vk::Rect2D {
+                                    offset: vk::Offset2D {
+                                        x: x as i32,
+                                        y: y as i32,
+                                    },
+                                    extent: vk::Extent2D {
+                                        width: rw.min(w.saturating_sub(x)),
+                                        height: rh.min(h.saturating_sub(y)),
+                                    },
+                                },
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .filter(|c| c.rect.extent.width > 0 && c.rect.extent.height > 0)
+                            .collect();
+                        if !clear.is_empty() {
+                            d.cmd_clear_attachments(
+                                self.cmd,
+                                &[vk::ClearAttachment {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    color_attachment: 0,
+                                    clear_value: vk::ClearValue {
+                                        color: vk::ClearColorValue { float32: [0.0; 4] },
+                                    },
+                                }],
+                                &clear,
+                            );
+                        }
+                    }
+                    d.cmd_end_rendering(self.cmd);
+                }
                 // a base is read by the shader; an output is copied by SteamVR from
                 // TRANSFER_SRC_OPTIMAL
                 let (layout, stage, access) = if base {
@@ -1334,8 +1457,8 @@ impl Painter {
                             m_pInstance: gpu.instance.handle().as_raw() as *mut _,
                             m_pQueue: gpu.queue.as_raw() as *mut _,
                             m_nQueueFamilyIndex: gpu.queue_family,
-                            m_nWidth: self.width,
-                            m_nHeight: self.height,
+                            m_nWidth: self.sizes[slot].width,
+                            m_nHeight: self.sizes[slot].height,
                             m_nFormat: OUT_FORMAT.as_raw() as u32,
                             m_nSampleCount: 1,
                         },
@@ -1398,6 +1521,7 @@ fn create_target(gpu: &Gpu, width: u32, height: u32) -> Result<Target> {
         height,
         vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::SAMPLED,
     )
 }

@@ -12,6 +12,10 @@ use std::ptr;
 
 use anyhow::{Context, Result, bail};
 
+/// The sort order every overlay starts with: above Full immersion's faces (0) and their
+/// windows (1).
+pub const SORT_ABOVE_SURROUND: u32 = 2;
+
 #[allow(
     clippy::all,
     unused_imports,
@@ -237,7 +241,8 @@ impl Vr {
         call!(self.system, GetTrackedDeviceActivityLevel(0))
     }
 
-    /// Overlays with a higher sort order draw over lower ones where they overlap.
+    /// Overlays with a higher sort order draw over lower ones where they overlap (equal ones:
+    /// farther first). New overlays get `SORT_ABOVE_SURROUND`.
     pub fn set_sort_order(&self, h: OverlayHandle, order: u32) {
         call!(self.overlay, SetOverlaySortOrder(h, order));
     }
@@ -300,6 +305,9 @@ impl Vr {
             ),
             "CreateOverlay",
         )?;
+        // Full immersion's surround is drawn under everything (sort orders 0 and 1: see
+        // immersion.rs), so everything else starts above it.
+        self.set_sort_order(h, SORT_ABOVE_SURROUND);
         Ok(h)
     }
 

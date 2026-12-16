@@ -24,7 +24,7 @@ use tracing::{info, warn};
 
 use crate::art::{self, Chip, INK, LAVENDER, Seg};
 use crate::layout::{self, Placement};
-use crate::openvr::{OverlayHandle, Vr, sys};
+use crate::openvr::{OverlayHandle, SORT_ABOVE_SURROUND, Vr, sys};
 
 // ---------------------------------------------------------------------------------------------
 // Room View, through the dashboard bar's button
@@ -879,14 +879,14 @@ impl Zone {
                 &format!("frame-mac-display.zonecorner.{n}.{k}"),
                 &format!("Peek zone {n} corner"),
             )?;
-            vr.set_sort_order(*h, 3);
+            vr.set_sort_order(*h, SORT_ABOVE_SURROUND + 3);
             vr.set_width(*h, HANDLE_M)?;
             vr.enable_mouse(*h, HANDLE_PX as f32, HANDLE_PX as f32)?;
             vr.set_raw_once(*h, &mut handle_image(k), HANDLE_PX, HANDLE_PX)?;
         }
-        vr.set_sort_order(video, 0);
-        vr.set_sort_order(frame, 1);
-        vr.set_sort_order(bar, 2);
+        vr.set_sort_order(video, SORT_ABOVE_SURROUND);
+        vr.set_sort_order(frame, SORT_ABOVE_SURROUND + 1);
+        vr.set_sort_order(bar, SORT_ABOVE_SURROUND + 2);
         vr.set_width(bar, BAR_W_M)?;
         vr.enable_mouse(bar, BAR_PX.0 as f32, BAR_PX.1 as f32)?;
         vr.set_raw_once(bar, &mut bar_image(false, false), BAR_PX.0, BAR_PX.1)?;
