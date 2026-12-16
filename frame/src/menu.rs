@@ -843,11 +843,18 @@ fn immersion_page(
     *y += ROW_H + ROW_GAP + 10.0;
     labels.push((inner.0 + 6.0, *y + 22.0, "LOOK".into(), 20.0, GREY));
     *y += 36.0;
-    // two columns of looks
+    // two columns of looks: the drawn ones, then the photos
+    use crate::immersion::FIRST_PHOTO;
     let gap = 10.0;
     let cw = (inner.1 - inner.0 - gap) / 2.0;
     for (i, name) in LOOKS.iter().enumerate() {
-        let x0 = inner.0 + (i % 2) as f32 * (cw + gap);
+        if i == FIRST_PHOTO {
+            *y += 6.0;
+            labels.push((inner.0 + 6.0, *y + 22.0, "PHOTOS".into(), 20.0, GREY));
+            *y += 36.0;
+        }
+        let col = if i < FIRST_PHOTO { i } else { i - FIRST_PHOTO } % 2;
+        let x0 = inner.0 + col as f32 * (cw + gap);
         let on = v.look.min(LOOKS.len() - 1) == i;
         chips.push((x0, *y, x0 + cw, *y + ROW_H, 14.0, if on { SKY } else { WHITE }));
         hits.push(((x0, *y, x0 + cw, *y + ROW_H), Hit::Look(i)));
@@ -858,7 +865,7 @@ fn immersion_page(
             24.0,
             INK,
         ));
-        if i % 2 == 1 || i + 1 == LOOKS.len() {
+        if col == 1 || i + 1 == LOOKS.len() || i + 1 == FIRST_PHOTO {
             *y += ROW_H + ROW_GAP;
         }
     }
@@ -1546,7 +1553,10 @@ mod tests {
             v5.peek_page = true;
             let mut v6 = view();
             v6.settings = true;
-            for (k, vv) in [view(), v2, v3.clone(), view(), v3, v4, v5, v6]
+            let mut v7 = view();
+            v7.immersion_page = true;
+            v7.look = crate::immersion::FIRST_PHOTO + 2;
+            for (k, vv) in [view(), v2, v3.clone(), view(), v3, v4, v5, v6, v7]
                 .iter()
                 .enumerate()
             {

@@ -9,12 +9,14 @@
 // lined up for each eye. The zone's inner edge fades over `feather` metres.
 // Two modes (ctr.w): 0 draws the face's look into its stored "base" image (once, the costly
 // part); 1 draws what's shown: the base, with the holes cut for each eye (often, cheap).
+// Photo looks (PHOTO and up) read a 360° photo, equirectangular, from `pano`.
 layout(set = 0, binding = 0) uniform sampler2D base;
+layout(set = 0, binding = 1) uniform sampler2D pano;
 layout(push_constant) uniform Push {
     vec4 fc;   // the face's centre; w: number of zones (0..4)
     vec4 fx;   // from the centre to the face's right edge; w: feather (metres)
     vec4 fy;   // from the centre to the face's top edge; w: the look (see LOOKS in immersion.rs)
-    vec4 eye0; // left eye
+    vec4 eye0; // left eye; w: a photo's turn (fraction of a full turn, to the left)
     vec4 eye1; // right eye
     vec4 ctr;  // the box's centre (the look is seen from here); w: mode
     float z[36]; // per zone: centre, half width vector, half height vector (9 floats)
@@ -25,7 +27,7 @@ layout(location = 0) out vec4 color;
 const float PI = 3.14159265;
 // keep in step with immersion.rs LOOKS
 const int NIGHT = 0, DAY = 1, SUNSET = 2, AURORA = 3, SPACE = 4, SYNTHWAVE = 5, OCEAN = 6,
-          STUDIO = 7, VOID = 8;
+          STUDIO = 7, VOID = 8, PHOTO = 9;
 
 float hash(vec3 p) {
     p = fract(p * 0.3183099 + vec3(0.71, 0.113, 0.419));
@@ -207,12 +209,36 @@ vec3 look(vec3 d, int k) {
     return vec3(0.006, 0.006, 0.008); // VOID
 }
 
+// a 360° photo: the image's centre is ahead (-Z), its top straight up
+vec3 photo(vec3 d) {
+    float u = 0.5 + atan(d.x, -d.z) / (2.0 * PI) + pc.eye0.w;
+    float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
+    return textureLod(pano, vec2(u, v), 0.0).rgb;
+}
+
+vec3 base_at(vec2 q, int k) {
+    vec3 p = pc.fc.xyz + (q.x * 2.0 - 1.0) * pc.fx.xyz + (1.0 - q.y * 2.0) * pc.fy.xyz;
+    vec3 dir = normalize(p - pc.ctr.xyz);
+    return k >= PHOTO ? photo(dir) : look(dir, k);
+}
+
 void main() {
     if (pc.ctr.w < 0.5) {
         // the base: the whole face, the same for both eyes
-        vec3 p = pc.fc.xyz + (uv.x * 2.0 - 1.0) * pc.fx.xyz + (1.0 - uv.y * 2.0) * pc.fy.xyz;
-        vec3 dir = normalize(p - pc.ctr.xyz);
-        color = vec4(clamp(look(dir, int(pc.fy.w + 0.5)), 0.0, 1.0), 1.0);
+        int k = int(pc.fy.w + 0.5);
+        vec3 c;
+        if (k >= PHOTO) {
+            // four samples a pixel: near straight up and down the photo is squeezed, and one
+            // sample would shimmer
+            vec2 px = vec2(dFdx(uv.x), dFdy(uv.y));
+            c = 0.25 * (base_at(uv + px * vec2(-0.125, -0.375), k)
+                      + base_at(uv + px * vec2(0.375, -0.125), k)
+                      + base_at(uv + px * vec2(0.125, 0.375), k)
+                      + base_at(uv + px * vec2(-0.375, 0.125), k));
+        } else {
+            c = base_at(uv, k);
+        }
+        color = vec4(clamp(c, 0.0, 1.0), 1.0);
         return;
     }
     bool right = uv.x >= 0.5;

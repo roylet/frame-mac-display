@@ -734,9 +734,13 @@ impl Converter {
 /// immersion's surround. Each "slot" (an overlay) has a ring of output images and one stored
 /// "base" image it may sample (binding 0): the costly part (the look) is drawn into the base
 /// once, and the frequent redraws (the holes) only read it. Drawing never blocks: `submit`
-/// starts it, `poll` hands back the finished images.
+/// starts it, `poll` hands back the finished images. Every slot may also sample one shared
+/// "panorama" (binding 1: an equirectangular photo, see `set_panorama`).
 pub struct Painter {
     sampler: vk::Sampler,
+    /// The panorama's: wraps around left to right.
+    pano_sampler: vk::Sampler,
+    pano: Target,
     dsl: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     /// Per slot: binding 0 is that slot's base.
@@ -787,18 +791,29 @@ impl Painter {
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
                 None,
             )?;
-            let binding = [vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let pano_sampler = d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?;
+            let binding = [0, 1].map(|b| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            });
             let dsl = d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),
                 None,
             )?;
             let sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: slots as u32,
+                descriptor_count: slots as u32 * 2,
             }];
             let pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -836,8 +851,17 @@ impl Painter {
                     .command_buffer_count(1),
             )?[0];
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            // until a photo is set: one grey pixel
+            let pano = create_image(
+                gpu,
+                1,
+                1,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?;
             let mut p = Painter {
                 sampler,
+                pano_sampler,
+                pano,
                 dsl,
                 pool,
                 sets,
@@ -876,8 +900,212 @@ impl Painter {
                 );
                 p.bases.push(base);
             }
+            p.upload_panorama(gpu, 1, 1, &[128, 128, 128, 255])?;
             Ok(p)
         }
+    }
+
+    /// The panorama every slot may sample (binding 1): `rgba` is `width` x `height` pixels,
+    /// equirectangular, sRGB-encoded like the outputs. Waits for the upload (a few ms); call it
+    /// only while not `busy`.
+    pub fn set_panorama(
+        &mut self,
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<()> {
+        anyhow::ensure!(self.in_flight.is_none(), "still drawing");
+        anyhow::ensure!(rgba.len() == (width * height * 4) as usize, "wrong panorama size");
+        let new = create_image(
+            gpu,
+            width,
+            height,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
+        let old = std::mem::replace(&mut self.pano, new);
+        let d = &gpu.device;
+        unsafe {
+            d.destroy_image_view(old.view, None);
+            d.destroy_image(old.image, None);
+            d.free_memory(old.memory, None);
+        }
+        self.upload_panorama(gpu, width, height, rgba)
+    }
+
+    /// Copy a finished output (an image `poll` handed back) to the CPU as RGBA (tests only).
+    #[cfg(test)]
+    pub fn read_back(&self, gpu: &Gpu, image: u64) -> Result<Vec<u8>> {
+        anyhow::ensure!(self.in_flight.is_none(), "still drawing");
+        let d = &gpu.device;
+        let size = (self.width * self.height * 4) as u64;
+        unsafe {
+            let buf = d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                None,
+            )?;
+            let req = d.get_buffer_memory_requirements(buf);
+            let mt = gpu.memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let mem = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mt),
+                None,
+            )?;
+            d.bind_buffer_memory(buf, mem, 0)?;
+            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default())?;
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: self.width,
+                    height: self.height,
+                    depth: 1,
+                });
+            d.cmd_copy_image_to_buffer(
+                self.cmd,
+                vk::Image::from_raw(image),
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buf,
+                &[region],
+            );
+            d.end_command_buffer(self.cmd)?;
+            let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
+            d.queue_submit2(
+                gpu.queue,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
+                self.fence,
+            )?;
+            d.wait_for_fences(&[self.fence], true, 5_000_000_000)?;
+            d.reset_fences(&[self.fence])?;
+            let p = d.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *const u8;
+            let out = std::slice::from_raw_parts(p, size as usize).to_vec();
+            d.unmap_memory(mem);
+            d.destroy_buffer(buf, None);
+            d.free_memory(mem, None);
+            Ok(out)
+        }
+    }
+
+    /// Copy `rgba` into `self.pano` (just created: undefined layout) and point every slot's
+    /// binding 1 at it.
+    fn upload_panorama(&mut self, gpu: &Gpu, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+        let d = &gpu.device;
+        let size = rgba.len() as u64;
+        unsafe {
+            let buf = d.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                None,
+            )?;
+            let req = d.get_buffer_memory_requirements(buf);
+            let mt = gpu.memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let mem = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mt),
+                None,
+            )?;
+            let result = (|| -> Result<()> {
+                d.bind_buffer_memory(buf, mem, 0)?;
+                let p = d.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
+                std::ptr::copy_nonoverlapping(rgba.as_ptr(), p, rgba.len());
+                d.unmap_memory(mem);
+                d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(
+                    self.cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let to_dst = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(self.pano.image)
+                    .subresource_range(color_range())];
+                d.cmd_pipeline_barrier2(
+                    self.cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+                );
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    });
+                d.cmd_copy_buffer_to_image(
+                    self.cmd,
+                    buf,
+                    self.pano.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+                let to_read = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(self.pano.image)
+                    .subresource_range(color_range())];
+                d.cmd_pipeline_barrier2(
+                    self.cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+                );
+                d.end_command_buffer(self.cmd)?;
+                let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(self.cmd)];
+                d.queue_submit2(
+                    gpu.queue,
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
+                    self.fence,
+                )?;
+                d.wait_for_fences(&[self.fence], true, 5_000_000_000)?;
+                d.reset_fences(&[self.fence])?;
+                Ok(())
+            })();
+            d.destroy_buffer(buf, None);
+            d.free_memory(mem, None);
+            result?;
+            let info = [vk::DescriptorImageInfo {
+                sampler: self.pano_sampler,
+                image_view: self.pano.view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }];
+            for &set in &self.sets {
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&info)],
+                    &[],
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Drawing under way (submit waits for `poll` to hand it back).
@@ -1061,7 +1289,15 @@ impl Painter {
                 .slots
                 .drain(..)
                 .flat_map(|(ring, _)| ring)
-                .chain(self.bases.drain(..));
+                .chain(self.bases.drain(..))
+                .chain(std::iter::once(std::mem::replace(
+                    &mut self.pano,
+                    Target {
+                        image: vk::Image::null(),
+                        memory: vk::DeviceMemory::null(),
+                        view: vk::ImageView::null(),
+                    },
+                )));
             for t in all {
                 d.destroy_image_view(t.view, None);
                 d.destroy_image(t.image, None);
@@ -1074,6 +1310,7 @@ impl Painter {
             d.destroy_descriptor_pool(self.pool, None);
             d.destroy_descriptor_set_layout(self.dsl, None);
             d.destroy_sampler(self.sampler, None);
+            d.destroy_sampler(self.pano_sampler, None);
         }
     }
 }
@@ -1089,6 +1326,22 @@ fn color_range() -> vk::ImageSubresourceRange {
 }
 
 fn create_target(gpu: &Gpu, width: u32, height: u32) -> Result<Target> {
+    create_image(
+        gpu,
+        width,
+        height,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::SAMPLED,
+    )
+}
+
+fn create_image(
+    gpu: &Gpu,
+    width: u32,
+    height: u32,
+    usage: vk::ImageUsageFlags,
+) -> Result<Target> {
     let d = &gpu.device;
     unsafe {
         let image = d.create_image(
@@ -1104,11 +1357,7 @@ fn create_target(gpu: &Gpu, width: u32, height: u32) -> Result<Target> {
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        | vk::ImageUsageFlags::TRANSFER_SRC
-                        | vk::ImageUsageFlags::SAMPLED,
-                )
+                .usage(usage)
                 .initial_layout(vk::ImageLayout::UNDEFINED),
             None,
         )?;
