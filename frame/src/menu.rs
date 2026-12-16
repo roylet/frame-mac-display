@@ -438,10 +438,10 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
         hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::PeekPage));
         labels.push((inner.0 + 20.0, y + 39.0, "Peek zones".into(), 26.0, INK));
-        let cur = if v.immersion {
-            "Holes in Full immersion".to_string()
-        } else if !v.peek {
+        let cur = if !v.peek {
             "Off".to_string()
+        } else if v.immersion {
+            "Holes in Full immersion".to_string()
         } else {
             match v.zones {
                 0 => "None yet".into(),
@@ -924,6 +924,7 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     }
     y += ROW_H + 4.0;
     let zones = match v.zones {
+        _ if !v.peek => "Peek zones are off: no windows to your desk.".to_string(),
         0 => "No peek zones yet: add one over your desk.".to_string(),
         1 => "1 peek zone: a window to your desk.".to_string(),
         n => format!("{n} peek zones: windows to your desk."),

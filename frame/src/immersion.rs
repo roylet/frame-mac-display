@@ -28,9 +28,12 @@ const FEATHER_M: f32 = 0.012;
 /// At most this many zones get holes (the shader's push constants hold four).
 pub const MAX_ZONES: usize = 4;
 /// Eyes moving less than this don't redraw the holes.
-const EYE_EPS_M: f32 = 0.0015;
-/// At most one hole redraw this often.
-const MIN_REPAINT: Duration = Duration::from_millis(22);
+const EYE_EPS_M: f32 = 0.0005;
+/// At most one hole redraw this often (about the display's rate).
+const MIN_REPAINT: Duration = Duration::from_millis(8);
+/// Holes are drawn for where your eyes will be when the compositor shows them: about two
+/// frames from now (paint, hand over, then the compositor's own frame).
+const PREDICT_S: f32 = 0.028;
 /// Moving this far from the box's centre moves the box.
 const RECENTRE_M: f32 = 1.0;
 /// The looks, in the order the menu shows them (the shader's numbering: keep in step with
@@ -149,6 +152,9 @@ pub struct Immersion {
     picture_checked: Instant,
     problem: Option<String>,
     warned_zones: bool,
+    /// Redraws, total and longest milliseconds, since `stats_at` (logged every 5 s).
+    stats: (u32, f32, f32),
+    stats_at: Instant,
 }
 
 impl Immersion {
@@ -181,6 +187,8 @@ impl Immersion {
             picture_checked: Instant::now() - Duration::from_secs(60),
             problem: None,
             warned_zones: false,
+            stats: (0, 0.0, 0.0),
+            stats_at: Instant::now(),
         })
     }
 
@@ -274,7 +282,7 @@ impl Immersion {
             self.problem = None;
         }
         let picture = use_picture && self.picture.is_some() && self.problem.is_none();
-        let Some(hmd) = vr.hmd_pose() else {
+        let Some(hmd) = vr.hmd_pose_at(PREDICT_S) else {
             return Ok(());
         };
         if self.offsets_at.elapsed() > Duration::from_secs(2) {
@@ -342,7 +350,22 @@ impl Immersion {
             .zip(&pushes)
             .map(|(&k, p)| (k, p.as_slice()))
             .collect();
+        let t0 = Instant::now();
         let mut textures = self.painter.paint(gpu, &jobs)?;
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.stats.0 += 1;
+        self.stats.1 += ms;
+        self.stats.2 = self.stats.2.max(ms);
+        if self.stats_at.elapsed() > Duration::from_secs(5) {
+            let (n, sum, max) = self.stats;
+            info!(
+                "full immersion: {:.0} redraws/s, {:.1} ms each (max {:.1})",
+                n as f32 / self.stats_at.elapsed().as_secs_f32(),
+                sum / n.max(1) as f32,
+                max
+            );
+            (self.stats, self.stats_at) = ((0, 0.0, 0.0), Instant::now());
+        }
         for (&k, tex) in faces.iter().zip(textures.iter_mut()) {
             vr.set_texture_vulkan(self.overlays[k], tex)?;
         }

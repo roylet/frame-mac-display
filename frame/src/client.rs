@@ -1898,7 +1898,10 @@ fn show(
             }
             // Wait briefly for network events, then drain what is queued.
             let mut batch = Vec::new();
-            let idle = screens.is_empty() && lively.elapsed() > Duration::from_secs(2);
+            // (Full immersion's holes follow your eyes: never idle while it's on)
+            let idle = screens.is_empty()
+                && immersion.is_none()
+                && lively.elapsed() > Duration::from_secs(2);
             let wait = Duration::from_millis(if idle { 60 } else { 8 });
             match events.recv_timeout(wait) {
                 Ok(e) => batch.push(e),
@@ -2332,7 +2335,8 @@ fn show(
             }
             room_view.watch(layouts.peek && layouts.zone_outlines && !zones.is_empty());
             // Full immersion: Room View on, the surround drawn around you with the zones as holes.
-            let immersed = layouts.peek && layouts.immersion && immersion_failed.is_none();
+            // (peek zones off: still immersed, just no holes)
+            let immersed = layouts.immersion && immersion_failed.is_none();
             if immersed && immersion.is_none() {
                 match crate::immersion::Immersion::new(&vr, &gpu) {
                     Ok(im) => {
@@ -2355,7 +2359,11 @@ fn show(
                 }
             }
             if let Some(im) = immersion.as_mut() {
-                let places: Vec<_> = zones.iter().map(|z| z.place).collect();
+                let places: Vec<_> = if layouts.peek {
+                    zones.iter().map(|z| z.place).collect()
+                } else {
+                    Vec::new()
+                };
                 if let Err(e) =
                     im.tick(&vr, &gpu, &places, layouts.look)
                 {
@@ -2429,12 +2437,12 @@ fn show(
                 _ => {}
             }
             // the panel comes and goes with Full immersion
-            if layouts.immersion && layouts.peek && panel.is_none() {
+            if layouts.immersion && panel.is_none() {
                 match Menu::new_panel(&vr, &menu) {
                     Ok(p) => panel = Some(p),
                     Err(e) => warn!("immersion panel: {e:#}"),
                 }
-            } else if !(layouts.immersion && layouts.peek)
+            } else if !layouts.immersion
                 && let Some(p) = panel.take()
             {
                 p.destroy(&vr);
@@ -2466,7 +2474,6 @@ fn show(
                         layouts.look = i;
                         if !layouts.immersion {
                             layouts.immersion = true;
-                            layouts.peek = true;
                             immersion_failed = None;
                         }
                         info!("immersion look: {}", crate::immersion::LOOKS[i]);
@@ -2487,7 +2494,6 @@ fn show(
                     MenuEvent::Tap(Hit::ImmersionToggle) => {
                         layouts.immersion = !layouts.immersion;
                         if layouts.immersion {
-                            layouts.peek = true;
                             immersion_failed = None; // try again
                         }
                         info!("full immersion {}", if layouts.immersion { "on" } else { "off" });

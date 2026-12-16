@@ -751,8 +751,8 @@ pub struct Painter {
     pub height: u32,
 }
 
-/// Images per slot: SteamVR copies an overlay's texture when it's set, so two are plenty.
-const PAINT_RING: usize = 2;
+/// Images per slot: the compositor may still be reading the last one while the next is drawn.
+const PAINT_RING: usize = 3;
 
 impl Painter {
     pub fn new(
