@@ -7,9 +7,11 @@
 //! bar, which is a page in Steam's UI, through Steam's local debug port (127.0.0.1:8080, open
 //! on the Frame by default). The same approach as SquintThru/KnockThru; this is our own code.
 //!
-//! Each zone is a faint outline (no laser input) with a small bar under it: − / + size, grip
-//! to move it, shape, and × to remove it (tap twice). Raw image uploads are costly for the
-//! compositor, so images are only drawn when a zone's shape or the theme changes, or × is armed.
+//! A zone is never drawn. In Manage zones it shows four corner handles (pull to resize) and a
+//! small bar under it: Size / Angle (what the thumbstick sets) and × to remove it (tap twice);
+//! the trigger on the zone drags it. Otherwise it's out of the way: the laser passes through.
+//! Raw image uploads are costly for the compositor, so images are only drawn when a zone's
+//! shape or the theme changes, or the bar changes.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -268,8 +270,6 @@ pub struct RoomView {
     tx: Sender<Cmd>,
     /// The last problem reaching the button (shown in the menu), cleared when it works again.
     pub problem: Arc<Mutex<Option<String>>>,
-    /// Room View is on, as last seen (watched, or switched by a peek).
-    on: Arc<std::sync::atomic::AtomicBool>,
     watching: bool,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -279,8 +279,7 @@ impl RoomView {
         let (tx, rx) = mpsc::channel();
         let problem = Arc::new(Mutex::new(None));
         let p = problem.clone();
-        let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let o = on.clone();
+        let o = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread = std::thread::Builder::new()
             .name("room-view".into())
             .spawn(move || room_view_thread(rx, p, o))
@@ -288,16 +287,11 @@ impl RoomView {
         RoomView {
             tx,
             problem,
-            on,
             watching: false,
             thread,
         }
     }
 
-    /// Whether Room View is on (kept up to date only while watching).
-    pub fn is_on(&self) -> bool {
-        self.on.load(std::sync::atomic::Ordering::Relaxed)
-    }
 
     pub fn watch(&mut self, on: bool) {
         if on != self.watching {
@@ -558,10 +552,12 @@ pub const ZONE_MAX_W: f32 = 1.6;
 
 /// The outline image's width in pixels (its height follows the zone's shape).
 const FRAME_PX: u32 = 512;
-const BAR_PX: (u32, u32) = (96, 72);
+const BAR_PX: (u32, u32) = (276, 72);
 /// Same scale as the screens' bars.
 const BAR_W_M: f32 = 0.575 * BAR_PX.0 as f32 / 1176.0;
-const B_REMOVE: (f32, f32) = (6.0, 90.0);
+/// The bar's buttons: what the thumbstick sets (size / angle), and × remove.
+const B_MODE: (f32, f32) = (6.0, 180.0);
+const B_REMOVE: (f32, f32) = (190.0, 270.0);
 const ZONE_MIN_H: f32 = 0.06;
 const ZONE_MAX_H: f32 = 1.2;
 /// Corner handles: curved lines floating just outside each corner; pull one to resize.
@@ -578,15 +574,11 @@ const CARRY_FOLLOW: f32 = 0.35;
 /// angle (radians). Clicking the stick switches between the two.
 const STICK_SIZE: f32 = 0.006;
 const STICK_ANGLE: f32 = 0.007;
-/// The thumbstick click (EVRButtonId k_EButton_Axis0).
-const STICK_CLICK: u64 = 1 << 32;
 /// Smallest and largest zone edge, metres.
 const ZONE_MIN_M: f32 = 0.05;
 const ZONE_MAX_M: f32 = 3.0;
 /// While resizing, the outline is drawn again at most this often (uploads are rationed).
 const RESIZE_REDRAW: Duration = Duration::from_millis(400);
-/// The thin outline's opacity while you're not working on the zone: hardly there.
-const FAINT_ALPHA: f32 = 0.12;
 /// Corner handles: how far the hand's movement resizes (1: the laser's hit exactly), how
 /// quickly the zone eases to the new size, the largest jump that counts (the laser nearly
 /// along the zone's plane), and how much a corner grows while pointed at.
@@ -664,7 +656,7 @@ fn frame_version(aspect: f32, thin: bool) -> (Vec<u8>, u32) {
 }
 
 /// A zone's bar: [ × ]. `armed`: a check instead (tap again).
-pub fn bar_image(armed: bool) -> Vec<u8> {
+pub fn bar_image(armed: bool, angle: bool) -> Vec<u8> {
     let shadow = 6.0;
     let (top, bot) = (2.0, BAR_PX.1 as f32 - shadow - 2.0);
     let cy = (top + bot) / 2.0;
@@ -673,7 +665,15 @@ pub fn bar_image(armed: bool) -> Vec<u8> {
     } else {
         [255.0, 179.0, 209.0]
     };
-    let chips: [Chip; 1] = [(B_REMOVE.0, top, B_REMOVE.1, bot, 14.0, pink)];
+    let mode = if angle {
+        [158.0, 230.0, 196.0]
+    } else {
+        [159.0, 216.0, 255.0]
+    };
+    let chips: [Chip; 2] = [
+        (B_MODE.0, top, B_MODE.1, bot, 14.0, mode),
+        (B_REMOVE.0, top, B_REMOVE.1, bot, 14.0, pink),
+    ];
     let x = (B_REMOVE.0 + B_REMOVE.1) / 2.0;
     let mut segs: Vec<Seg> = Vec::new();
     if armed {
@@ -683,7 +683,20 @@ pub fn bar_image(armed: bool) -> Vec<u8> {
         segs.push((x - 11.0, cy - 11.0, x + 11.0, cy + 11.0, 4.0));
         segs.push((x - 11.0, cy + 11.0, x + 11.0, cy - 11.0, 4.0));
     }
-    art::paint(BAR_PX.0, BAR_PX.1, &chips, &segs, shadow, 4.5)
+    let mut img = art::paint(BAR_PX.0, BAR_PX.1, &chips, &segs, shadow, 4.5);
+    let text = crate::menu::Text::new();
+    let s = if angle { "Angle" } else { "Size" };
+    let tw = text.width(s, 30.0);
+    text.draw(
+        &mut img,
+        BAR_PX.0,
+        (B_MODE.0 + B_MODE.1) / 2.0 - tw / 2.0,
+        cy + 11.0,
+        s,
+        30.0,
+        INK,
+    );
+    img
 }
 
 /// Corner `k` (0 bottom-left, 1 bottom-right, 2 top-left, 3 top-right): which side it's on
@@ -832,21 +845,16 @@ pub struct Zone {
     remove_armed: Option<Instant>,
     /// Corners drawn larger (pointed at, or being pulled).
     handle_big: [bool; 4],
-    /// The thumbstick sets the angle (else the size); the click as last seen; the controller
-    /// last pointing at the zone; the last stick change (redraw the outline after).
+    /// The thumbstick sets the angle (else the size: the bar's button); the last stick
+    /// change (redraw the outline after).
     stick_angle: bool,
-    click_down: bool,
-    laser_dev: Option<u32>,
     stick_at: Option<Instant>,
     /// Drawn solid (Some(true)) or thin (Some(false)); None: not set up yet.
     solid: Option<bool>,
-    /// The thin outline shows while you're not working on the zone (off: invisible, but
-    /// pointing at it still brings it up).
-    outline: bool,
     frame_h: u32,
     shown: bool,
     /// Manage zones (from the menu): the frame, its bar and corners show and take the laser.
-    /// Otherwise the zone is invisible (or a faint outline) and the laser passes through.
+    /// Otherwise there's nothing to see and the laser passes through.
     managing: bool,
 }
 
@@ -881,7 +889,7 @@ impl Zone {
         vr.set_sort_order(bar, 2);
         vr.set_width(bar, BAR_W_M)?;
         vr.enable_mouse(bar, BAR_PX.0 as f32, BAR_PX.1 as f32)?;
-        vr.set_raw_once(bar, &mut bar_image(false), BAR_PX.0, BAR_PX.1)?;
+        vr.set_raw_once(bar, &mut bar_image(false, false), BAR_PX.0, BAR_PX.1)?;
         let mut z = Zone {
             place,
             frame,
@@ -895,11 +903,8 @@ impl Zone {
             remove_armed: None,
             handle_big: [false; 4],
             stick_angle: false,
-            click_down: false,
-            laser_dev: None,
             stick_at: None,
             solid: None,
-            outline: true,
             frame_h: 0,
             shown: false,
             managing: false,
@@ -931,9 +936,10 @@ impl Zone {
         if self.solid == Some(solid) {
             return;
         }
+        // the zone itself is never drawn (the purple frame is gone): while managing it's an
+        // invisible target for the laser, otherwise it isn't there at all
+        vr.set_alpha(self.frame, 0.0);
         if solid {
-            vr.set_texture_bounds(self.frame, 0.0, 0.5, 1.0, 1.0);
-            vr.set_alpha(self.frame, 1.0);
             if self.shown {
                 let _ = vr.show(self.frame);
                 let _ = vr.show(self.bar);
@@ -942,13 +948,7 @@ impl Zone {
                 }
             }
         } else {
-            vr.set_texture_bounds(self.frame, 0.0, 0.0, 1.0, 0.5);
-            vr.set_alpha(self.frame, FAINT_ALPHA);
-            if self.outline && self.shown {
-                let _ = vr.show(self.frame);
-            } else {
-                vr.hide(self.frame);
-            }
+            vr.hide(self.frame);
             vr.hide(self.bar);
             for h in self.handles {
                 vr.hide(h);
@@ -960,12 +960,7 @@ impl Zone {
     /// Light/dark changed: draw it again (two uploads, once).
     pub fn retheme(&mut self, vr: &Vr) {
         self.redraw_frame(vr);
-        let _ = vr.set_raw_once(
-            self.bar,
-            &mut bar_image(self.remove_armed.is_some()),
-            BAR_PX.0,
-            BAR_PX.1,
-        );
+        self.draw_bar(vr);
     }
 
     fn apply(&self, vr: &Vr) {
@@ -985,17 +980,6 @@ impl Zone {
             let (sx, sy) = corner_sides(k);
             let at = [sx * (w / 2.0 + off), sy * (h / 2.0 + off), 0.006];
             let _ = vr.set_transform(hd, &self.place.pose(at));
-        }
-    }
-
-    /// Show the faint outline, or nothing, while you're not working on the zone.
-    pub fn set_outline(&mut self, vr: &Vr, on: bool) {
-        if on != self.outline {
-            self.outline = on;
-            if self.solid == Some(false) {
-                self.solid = None; // set the alpha again
-                self.set_solid(vr, false);
-            }
         }
     }
 
@@ -1118,27 +1102,23 @@ impl Zone {
         self.apply(vr);
     }
 
-    /// The thumbstick click, on the controller pointing at the zone (or dragging it).
-    fn watch_click(&mut self, vr: &Vr) {
-        let dev = match &self.drag {
-            Some(g) => Some(g.device()),
-            None => self.laser_dev.filter(|_| self.pointed_at(vr)),
-        };
-        let pressed = dev
-            .and_then(|d| vr.controller_buttons(d))
-            .is_some_and(|b| b & STICK_CLICK != 0);
-        if pressed && !self.click_down {
-            self.stick_angle = !self.stick_angle;
-            info!(
-                "peek zone: thumbstick sets {}",
-                if self.stick_angle { "angle" } else { "size" }
-            );
-        }
-        self.click_down = pressed;
+    /// The bar's Size / Angle button: what the thumbstick sets.
+    fn toggle_stick(&mut self, vr: &Vr) {
+        self.stick_angle = !self.stick_angle;
+        info!(
+            "peek zone: thumbstick sets {}",
+            if self.stick_angle { "angle" } else { "size" }
+        );
+        self.draw_bar(vr);
     }
 
-    fn pointed_at(&self, vr: &Vr) -> bool {
-        vr.is_hover_target(self.frame) || self.handles.iter().any(|&h| vr.is_hover_target(h))
+    fn draw_bar(&self, vr: &Vr) {
+        let _ = vr.set_raw_once(
+            self.bar,
+            &mut bar_image(self.remove_armed.is_some(), self.stick_angle),
+            BAR_PX.0,
+            BAR_PX.1,
+        );
     }
 
     /// The grab in progress, followed: carried, or a corner pulled.
@@ -1210,23 +1190,10 @@ impl Zone {
     /// faint.
     pub fn handle(&mut self, vr: &Vr, _dt: f32) -> ZoneAction {
         let mut action = ZoneAction::None;
-        let hover = |t: u32| {
-            matches!(
-                t,
-                sys::EVREventType_EVREventType_VREvent_MouseMove
-                    | sys::EVREventType_EVREventType_VREvent_MouseEnter
-                    | sys::EVREventType_EVREventType_VREvent_MouseButtonDown
-                    | sys::EVREventType_EVREventType_VREvent_MouseButtonUp
-                    | sys::EVREventType_EVREventType_VREvent_ScrollSmooth
-            )
-        };
         // the zone itself (Manage zones): holding the trigger drags it; the thumbstick sets
         // its size, or after a click its angle
         while let Some(ev) = vr.poll_overlay_event(self.frame) {
             let t = ev.eventType;
-            if hover(t) {
-                self.laser_dev = Some(ev.trackedDeviceIndex);
-            }
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
                 self.carry(vr, ev.trackedDeviceIndex);
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp {
@@ -1244,9 +1211,6 @@ impl Zone {
         for k in 0..4 {
             while let Some(ev) = vr.poll_overlay_event(self.handles[k]) {
                 let t = ev.eventType;
-                if hover(t) {
-                    self.laser_dev = Some(ev.trackedDeviceIndex);
-                }
                 if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
                     self.grab_corner(vr, ev.trackedDeviceIndex, k);
                 } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
@@ -1259,11 +1223,14 @@ impl Zone {
         while let Some(ev) = vr.poll_overlay_event(self.bar) {
             let t = ev.eventType;
             if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
-                if self.remove_armed.is_some_and(|t| t > Instant::now()) {
+                let m = unsafe { ev.data.mouse };
+                if m.x < (B_MODE.1 + B_REMOVE.0) / 2.0 {
+                    self.toggle_stick(vr);
+                } else if self.remove_armed.is_some_and(|t| t > Instant::now()) {
                     action = action.max(ZoneAction::Remove);
                 } else {
                     self.remove_armed = Some(Instant::now() + REMOVE_CONFIRM);
-                    let _ = vr.set_raw_once(self.bar, &mut bar_image(true), BAR_PX.0, BAR_PX.1);
+                    self.draw_bar(vr);
                 }
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp && self.release(vr)
             {
@@ -1272,14 +1239,11 @@ impl Zone {
         }
         if self.remove_armed.is_some_and(|t| t <= Instant::now()) {
             self.remove_armed = None;
-            let _ = vr.set_raw_once(self.bar, &mut bar_image(false), BAR_PX.0, BAR_PX.1);
+            self.draw_bar(vr);
         }
         self.follow(vr);
         // solid, with its bar and corners, all the time you're managing zones
         self.set_solid(vr, self.managing);
-        if self.managing {
-            self.watch_click(vr);
-        }
         // the stick's resize settled: the outline fits the new shape
         if self.stick_at.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
             self.stick_at = None;
@@ -1448,7 +1412,7 @@ mod tests {
         }
         assert_eq!(a(FRAME_PX / 2, 9), 0, "thin: nothing 9 px in");
         assert!(a(FRAME_PX / 2, h + 9) > 100, "solid: a thick band");
-        let bar = bar_image(false);
+        let bar = bar_image(false, true);
         assert_eq!(bar.len(), (BAR_PX.0 * BAR_PX.1 * 4) as usize);
         if let Ok(p) = std::env::var("PEEK_PPM") {
             let h = h * 2;

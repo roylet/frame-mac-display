@@ -1,16 +1,14 @@
 //! Full immersion: Room View stays on, and a box of six overlays around you hides the room
 //! except through your peek zones, which become windows to the real desk (keyboard, mouse,
-//! hands) in SteamVR's own colour passthrough. Everywhere else shows a sky, or your own 360°
-//! picture (`~/Pictures/frame-surround.jpg` or `.png`, equirectangular).
+//! hands) in SteamVR's own colour passthrough. Everywhere else shows a look: a sky, space, a
+//! grid world… (all drawn procedurally).
 //!
 //! Each face is a side-by-side stereo overlay drawn on the GPU (shaders/surround.frag): for each
 //! eye, a pixel is see-through where the line from that eye to it passes through a zone, so the
 //! holes line up with the zones in 3D. Faces are redrawn only when something changes: the zones,
-//! the theme, the picture, or (for faces with a hole on them) your eyes moving.
+//! the look, or (for faces with a hole on them) your eyes moving.
 
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tracing::{info, warn};
@@ -37,8 +35,8 @@ const PREDICT_S: f32 = 0.028;
 /// Moving this far from the box's centre moves the box.
 const RECENTRE_M: f32 = 1.0;
 /// The looks, in the order the menu shows them (the shader's numbering: keep in step with
-/// surround.frag). The last is your own picture.
-pub const LOOKS: [&str; 10] = [
+/// surround.frag).
+pub const LOOKS: [&str; 9] = [
     "Night sky",
     "Daylight",
     "Sunset",
@@ -48,13 +46,7 @@ pub const LOOKS: [&str; 10] = [
     "Ocean",
     "Studio",
     "Void",
-    "My picture",
 ];
-pub const PICTURE: usize = LOOKS.len() - 1;
-/// Where your own picture goes.
-pub const PICTURE_NAMES: [&str; 3] = ["frame-surround.jpg", "frame-surround.jpeg", "frame-surround.png"];
-/// Pictures are scaled down to this width (equirectangular: height is half).
-const PICTURE_MAX_W: u32 = 4096;
 
 /// The six faces: (outward direction, the face's "up").
 const FACES: [([f32; 3], [f32; 3]); 6] = [
@@ -129,28 +121,18 @@ fn exit_face(centre: V3, eye: V3, point: V3) -> Option<usize> {
     best.map(|(_, k)| k)
 }
 
-enum PictureMsg {
-    Loaded(PathBuf, SystemTime, Vec<u8>, u32, u32),
-    Failed(PathBuf, SystemTime, String),
-}
-
 pub struct Immersion {
     painter: Painter,
     overlays: [OverlayHandle; 6],
     centre: V3,
     shown: bool,
     /// What the faces were last drawn for.
-    drawn_for: Option<(Vec<[V3; 3]>, usize, bool)>,
+    drawn_for: Option<(Vec<[V3; 3]>, usize)>,
     drawn_eyes: [V3; 2],
     hole_faces: [bool; 6],
     painted_at: Instant,
     eye_offsets: [V3; 2],
     offsets_at: Instant,
-    /// Your picture: the file shown (and its time), a load under way, the last problem.
-    picture: Option<(PathBuf, SystemTime)>,
-    picture_rx: Option<Receiver<PictureMsg>>,
-    picture_checked: Instant,
-    problem: Option<String>,
     warned_zones: bool,
     /// Redraws, total and longest milliseconds, since `stats_at` (logged every 5 s).
     stats: (u32, f32, f32),
@@ -182,19 +164,10 @@ impl Immersion {
             painted_at: Instant::now() - Duration::from_secs(1),
             eye_offsets: vr.eye_offsets(),
             offsets_at: Instant::now(),
-            picture: None,
-            picture_rx: None,
-            picture_checked: Instant::now() - Duration::from_secs(60),
-            problem: None,
             warned_zones: false,
             stats: (0, 0.0, 0.0),
             stats_at: Instant::now(),
         })
-    }
-
-    /// Why your picture isn't shown, for the menu.
-    pub fn problem(&self) -> Option<String> {
-        self.problem.clone()
     }
 
     fn place_faces(&self, vr: &Vr) {
@@ -208,65 +181,6 @@ impl Immersion {
         }
     }
 
-    /// Look for your picture now and then, and load it on a thread of its own.
-    fn check_picture(&mut self, gpu: &Gpu, want: bool) {
-        if let Some(rx) = &self.picture_rx {
-            match rx.try_recv() {
-                Ok(PictureMsg::Loaded(path, mtime, rgba, w, h)) => {
-                    self.picture_rx = None;
-                    match self.painter.set_picture(gpu, &rgba, w, h) {
-                        Ok(()) => {
-                            info!("full immersion: picture {} ({w}x{h})", path.display());
-                            self.picture = Some((path, mtime));
-                            self.problem = None;
-                            self.drawn_for = None;
-                        }
-                        Err(e) => self.problem = Some(format!("Couldn't use the picture: {e:#}")),
-                    }
-                }
-                Ok(PictureMsg::Failed(path, mtime, e)) => {
-                    self.picture_rx = None;
-                    warn!("full immersion: {}: {e}", path.display());
-                    self.picture = Some((path, mtime)); // don't retry until it changes
-                    self.problem = Some(format!("Couldn't read the picture: {e}"));
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => self.picture_rx = None,
-            }
-            return;
-        }
-        if !want || self.picture_checked.elapsed() < Duration::from_secs(3) {
-            return;
-        }
-        self.picture_checked = Instant::now();
-        let dir = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("Pictures");
-        let found = PICTURE_NAMES.iter().map(|n| dir.join(n)).find_map(|p| {
-            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
-            Some((p, t))
-        });
-        let Some((path, mtime)) = found else {
-            self.problem = Some("No picture: put one at ~/Pictures/frame-surround.jpg".into());
-            return;
-        };
-        if self.picture.as_ref() == Some(&(path.clone(), mtime)) {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        self.picture_rx = Some(rx);
-        let _ = std::thread::Builder::new()
-            .name("surround-picture".into())
-            .spawn(move || {
-                let msg = match load_picture(&path) {
-                    Ok((rgba, w, h)) => PictureMsg::Loaded(path, mtime, rgba, w, h),
-                    Err(e) => PictureMsg::Failed(path, mtime, format!("{e:#}")),
-                };
-                let _ = tx.send(msg);
-            });
-    }
-
     /// Keep the faces up to date. `zones`: the active session's peek zones.
     pub fn tick(
         &mut self,
@@ -275,13 +189,7 @@ impl Immersion {
         zones: &[Placement],
         look: usize,
     ) -> Result<()> {
-        let look = look.min(PICTURE);
-        let use_picture = look == PICTURE;
-        self.check_picture(gpu, use_picture);
-        if !use_picture {
-            self.problem = None;
-        }
-        let picture = use_picture && self.picture.is_some() && self.problem.is_none();
+        let look = look.min(LOOKS.len() - 1);
         let Some(hmd) = vr.hmd_pose_at(PREDICT_S) else {
             return Ok(());
         };
@@ -304,9 +212,7 @@ impl Immersion {
             self.warned_zones = true;
         }
         let zv: Vec<[V3; 3]> = zones.iter().take(MAX_ZONES).map(zone_vectors).collect();
-        // no picture yet (or it failed): night sky meanwhile
-        let look = if use_picture && !picture { 0 } else { look };
-        let key = (zv.clone(), look, picture);
+        let key = (zv.clone(), look);
         if self.drawn_for.as_ref() != Some(&key) {
             all = true;
         }
@@ -411,18 +317,4 @@ impl Immersion {
         self.painter.destroy(gpu);
         info!("full immersion: off");
     }
-}
-
-/// Decode a picture to RGBA, at most PICTURE_MAX_W wide.
-fn load_picture(path: &std::path::Path) -> Result<(Vec<u8>, u32, u32)> {
-    let img = image::open(path)?;
-    let img = if img.width() > PICTURE_MAX_W {
-        let h = (img.height() as u64 * PICTURE_MAX_W as u64 / img.width() as u64) as u32;
-        img.resize_exact(PICTURE_MAX_W, h.max(1), image::imageops::FilterType::Triangle)
-    } else {
-        img
-    };
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Ok((rgba.into_raw(), w, h))
 }

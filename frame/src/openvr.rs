@@ -397,16 +397,6 @@ impl Vr {
         )
     }
 
-    /// A controller's pressed buttons (bit n: EVRButtonId n; the thumbstick click is 32).
-    pub fn controller_buttons(&self, dev: u32) -> Option<u64> {
-        let mut st: VRControllerState_t = unsafe { std::mem::zeroed() };
-        let ok = call!(
-            self.system,
-            GetControllerState(dev, &mut st, std::mem::size_of::<VRControllerState_t>() as u32)
-        );
-        ok.then_some(st.ulButtonPressed)
-    }
-
     /// No laser input: the laser passes through to what's behind.
     pub fn disable_mouse(&self, h: OverlayHandle) {
         call!(

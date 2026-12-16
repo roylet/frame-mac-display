@@ -557,8 +557,7 @@ pub struct Layouts {
     /// peek zones, which become windows to the real desk (immersion.rs).
     #[serde(default)]
     pub immersion: bool,
-    /// Full immersion's look: an index into `immersion::LOOKS` (the last is your own 360°
-    /// picture, ~/Pictures/frame-surround.jpg).
+    /// Full immersion's look: an index into `immersion::LOOKS`.
     #[serde(default)]
     pub look: usize,
 }

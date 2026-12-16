@@ -2303,12 +2303,6 @@ fn show(
             for (i, z) in zones.iter_mut().enumerate() {
                 z.set_shown(&vr, layouts.peek);
                 z.set_managing(&vr, managing && layouts.peek);
-                // the faint outline: Room View peeks only, while Room View is on (camera
-                // windows have no borders); pointing at a zone always brings it up
-                z.set_outline(
-                    &vr,
-                    layouts.zone_outlines && room_view.is_on() && !layouts.immersion,
-                );
                 if !layouts.peek {
                     continue;
                 }
@@ -2336,7 +2330,7 @@ fn show(
                 info!("peek zone removed ({} left)", layouts.zones.len());
                 dirty_since.get_or_insert(Instant::now());
             }
-            room_view.watch(layouts.peek && layouts.zone_outlines && !zones.is_empty());
+            room_view.watch(false); // (it showed outlines while Room View was on; they're gone)
             // Full immersion: Room View on, the surround drawn around you with the zones as holes.
             // (peek zones off: still immersed, just no holes)
             let immersed = layouts.immersion && immersion_failed.is_none();
@@ -2500,10 +2494,6 @@ fn show(
                             immersion_failed = None; // try again
                         }
                         info!("full immersion {}", if layouts.immersion { "on" } else { "off" });
-                        dirty_since.get_or_insert(Instant::now());
-                    }
-                    MenuEvent::Tap(Hit::OutlinesToggle) => {
-                        layouts.zone_outlines = !layouts.zone_outlines;
                         dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::PeekToggle) => {
@@ -2796,15 +2786,12 @@ fn show(
                 update: update_state.label(),
                 update_ready: matches!(update_state, crate::update::State::Available(_)),
                 off_when_removed: layouts.off_when_removed,
-                zone_outlines: layouts.zone_outlines,
                 zone_windows: false,
                 immersion_page,
                 managing,
                 immersion: layouts.immersion,
                 look: layouts.look,
-                immersion_problem: immersion_failed
-                    .clone()
-                    .or_else(|| immersion.as_ref().and_then(|i| i.problem())),
+                immersion_problem: immersion_failed.clone(),
                 window_problem: None,
                 battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),

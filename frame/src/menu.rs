@@ -148,12 +148,10 @@ pub struct View {
     /// Peek zones on, and how many the session has.
     pub peek: bool,
     pub zones: usize,
-    /// Zones' faint outlines shown.
-    pub zone_outlines: bool,
     /// Zones are camera windows (else Room View peeks).
     pub zone_windows: bool,
     /// The immersion page; Full immersion on; its look (index into `immersion::LOOKS`); why it
-    /// (or your picture) can't be shown.
+    /// can't be shown.
     pub immersion_page: bool,
     /// Manage zones is on.
     pub managing: bool,
@@ -201,7 +199,6 @@ pub enum Hit {
     /// Open the peek zones page; switch them on/off; add one; bring them all in front of you.
     PeekPage,
     PeekToggle,
-    OutlinesToggle,
     /// Full immersion: its page; on/off (also in the folded header); pick a look; the panel's
     /// previous / next look.
     ImmersionPage,
@@ -469,7 +466,7 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::ImmersionPage));
         labels.push((inner.0 + 20.0, y + 39.0, "Immersion".into(), 26.0, INK));
         let cur = if v.immersion {
-            crate::immersion::LOOKS[v.look.min(crate::immersion::PICTURE)]
+            crate::immersion::LOOKS[v.look.min(crate::immersion::LOOKS.len() - 1)]
         } else {
             "Off"
         };
@@ -732,17 +729,6 @@ fn peek_page(
         v.managing,
         Hit::ManageZones,
     );
-    if !v.zone_windows && !v.immersion {
-        row(
-            chips,
-            hits,
-            labels,
-            "Outlines",
-            if v.zone_outlines { "On" } else { "Off" },
-            v.zone_outlines,
-            Hit::OutlinesToggle,
-        );
-    }
     row(
         chips,
         hits,
@@ -782,15 +768,10 @@ fn peek_page(
     } else {
         note("Look at it and the room shows (Room View).", GREY);
     }
-    if v.zone_windows || v.immersion {
-        note("Point at a zone to see its edges.", GREY);
-    } else {
-        note("Outlines show while Room View is on.", GREY);
-    }
     if v.managing {
         note("Trigger on a zone: drag it. Thumbstick: width", GREY);
-        note("and height; click it for tilt and turn.", GREY);
-        note("Pull a corner to resize; × removes it.", GREY);
+        note("and height, or tilt and turn: the button", GREY);
+        note("under it switches. Pull a corner to resize.", GREY);
     } else {
         note("Manage zones to move, size or remove them.", GREY);
     }
@@ -828,7 +809,7 @@ fn immersion_page(
     hits: &mut Vec<(Rect, Hit)>,
     labels: &mut Vec<Label>,
 ) {
-    use crate::immersion::{LOOKS, PICTURE};
+    use crate::immersion::LOOKS;
     labels.push((inner.0 + 6.0, *y + 22.0, "IMMERSION".into(), 20.0, GREY));
     *y += 36.0;
     chips.push((
@@ -852,7 +833,7 @@ fn immersion_page(
     let cw = (inner.1 - inner.0 - gap) / 2.0;
     for (i, name) in LOOKS.iter().enumerate() {
         let x0 = inner.0 + (i % 2) as f32 * (cw + gap);
-        let on = v.look.min(PICTURE) == i;
+        let on = v.look.min(LOOKS.len() - 1) == i;
         chips.push((x0, *y, x0 + cw, *y + ROW_H, 14.0, if on { SKY } else { WHITE }));
         hits.push(((x0, *y, x0 + cw, *y + ROW_H), Hit::Look(i)));
         labels.push((
@@ -878,8 +859,6 @@ fn immersion_page(
     };
     note("Room View stays on, hidden except through", GREY);
     note("your peek zones: your desk, hands, keyboard.", GREY);
-    note("My picture: a 360° photo at", GREY);
-    note("~/Pictures/frame-surround.jpg", GREY);
     if let Some(p) = &v.immersion_problem {
         note(p, [200.0, 60.0, 70.0]);
     } else if let Some(p) = &v.peek_problem {
@@ -902,7 +881,7 @@ fn immersion_page(
 
 /// The immersion panel, under the menu while Full immersion is on: the look, and peek zones.
 pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
-    use crate::immersion::{LOOKS, PICTURE};
+    use crate::immersion::LOOKS;
     let w = MENU_W_PX as f32;
     let shadow = 8.0;
     let inner = (PAD, w - PAD - shadow);
@@ -922,7 +901,7 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     labels.push((inner.1 - bw / 2.0 - 8.0, y + 41.0, "›".into(), 34.0, INK));
     chips.push((inner.0 + bw + 10.0, y, inner.1 - bw - 10.0, y + ROW_H, 14.0, SKY));
     hits.push(((inner.0 + bw + 10.0, y, inner.1 - bw - 10.0, y + ROW_H), Hit::ImmersionPage));
-    let name = LOOKS[v.look.min(PICTURE)];
+    let name = LOOKS[v.look.min(LOOKS.len() - 1)];
     let nw = text.width(name, 26.0);
     labels.push(((inner.0 + inner.1) / 2.0 - nw / 2.0, y + 39.0, name.into(), 26.0, INK));
     y += ROW_H + ROW_GAP;
@@ -1393,7 +1372,6 @@ mod tests {
             peek_page: false,
             peek: true,
             zones: 2,
-            zone_outlines: true,
             zone_windows: false,
             immersion_page: false,
             managing: false,
@@ -1442,8 +1420,8 @@ mod tests {
         // the panel under the menu
         let mut v = view();
         v.immersion = true;
-        v.look = crate::immersion::PICTURE;
-        v.immersion_problem = Some("No picture".into());
+        v.look = 8;
+        v.immersion_problem = Some("Couldn't start".into());
         let (img, hp, hits) = render_panel(&t, &v);
         assert_eq!(img.len(), (MENU_W_PX * hp * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
@@ -1469,7 +1447,7 @@ mod tests {
         v.peek_problem = Some("Steam's debug port isn't open".into());
         let (_, _, hits) = render(&t, &v);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(has(Hit::OutlinesToggle));
+        assert!(has(Hit::ManageZones));
         assert!(has(Hit::PeekToggle) && has(Hit::AddZone) && has(Hit::ZonesToMe) && has(Hit::Back));
         v.zones = 0;
         let (_, _, hits) = render(&t, &v);

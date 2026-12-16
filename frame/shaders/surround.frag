@@ -1,13 +1,12 @@
 #version 450
 // Full immersion: one face of the box drawn around you while Room View is on. It hides the room
-// except through your peek zones, and shows a "look" (a sky, space, a grid world… or your own
-// 360° picture) everywhere else.
+// except through your peek zones, and shows a "look" (a sky, space, a grid world…) everywhere
+// else.
 //
 // The texture is side-by-side stereo: the left half is the left eye's, the right half the right
 // eye's. A pixel is a point P on the face; if the line from that eye to P passes through a zone
 // (in front of the face), the pixel is see-through, so the zone shows the real room, exactly
 // lined up for each eye. The zone's inner edge fades over `feather` metres.
-layout(set = 0, binding = 0) uniform sampler2D picture;
 layout(push_constant) uniform Push {
     vec4 fc;   // the face's centre; w: number of zones (0..4)
     vec4 fx;   // from the centre to the face's right edge; w: feather (metres)
@@ -23,7 +22,7 @@ layout(location = 0) out vec4 color;
 const float PI = 3.14159265;
 // keep in step with immersion.rs LOOKS
 const int NIGHT = 0, DAY = 1, SUNSET = 2, AURORA = 3, SPACE = 4, SYNTHWAVE = 5, OCEAN = 6,
-          STUDIO = 7, VOID = 8, PICTURE = 9;
+          STUDIO = 7, VOID = 8;
 
 float hash(vec3 p) {
     p = fract(p * 0.3183099 + vec3(0.71, 0.113, 0.419));
@@ -236,12 +235,6 @@ void main() {
     vec3 dir = normalize(p - pc.ctr.xyz);
     int k = int(pc.fy.w + 0.5);
     vec3 rgb;
-    if (k == PICTURE) {
-        float lon = atan(dir.x, -dir.z);
-        float lat = acos(clamp(dir.y, -1.0, 1.0));
-        rgb = texture(picture, vec2(0.5 + lon / (2.0 * PI), lat / PI)).rgb;
-    } else {
-        rgb = look(dir, k);
-    }
+    rgb = look(dir, k);
     color = vec4(clamp(rgb, 0.0, 1.0), alpha);
 }
