@@ -2456,6 +2456,11 @@ fn show(
                     }
                     MenuEvent::Tap(Hit::Header) => {}
                     MenuEvent::Tap(Hit::Settings) => settings_page = true,
+                    // the peek zones page is under the immersion page: back goes there
+                    MenuEvent::Tap(Hit::Back) if peek_page => {
+                        peek_page = false;
+                        immersion_page = true;
+                    }
                     MenuEvent::Tap(Hit::Back) => {
                         settings_page = false;
                         presets_page = false;
@@ -2487,7 +2492,11 @@ fn show(
                         info!("immersion look: {}", crate::immersion::LOOKS[layouts.look]);
                         dirty_since.get_or_insert(Instant::now());
                     }
-                    MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
+                    MenuEvent::Tap(Hit::PeekPage) => {
+                        peek_page = true;
+                        immersion_page = false;
+                        menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
+                    }
                     MenuEvent::Tap(Hit::ImmersionToggle) => {
                         layouts.immersion = !layouts.immersion;
                         if layouts.immersion {

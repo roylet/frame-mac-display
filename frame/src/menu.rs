@@ -435,25 +435,6 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         labels.push((inner.1 - 56.0 - cw, y + 37.0, cur.into(), 20.0, GREY));
         labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
         y += ROW_H + ROW_GAP;
-        // peek zones
-        chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
-        hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::PeekPage));
-        labels.push((inner.0 + 20.0, y + 39.0, "Peek zones".into(), 26.0, INK));
-        let cur = if !v.peek {
-            "Off".to_string()
-        } else if v.immersion {
-            "Holes in Full immersion".to_string()
-        } else {
-            match v.zones {
-                0 => "None yet".into(),
-                1 => "1 zone".into(),
-                n => format!("{n} zones"),
-            }
-        };
-        let cw = text.width(&cur, 20.0);
-        labels.push((inner.1 - 56.0 - cw, y + 37.0, cur, 20.0, GREY));
-        labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
-        y += ROW_H + ROW_GAP;
         // immersion
         chips.push((
             inner.0,
@@ -825,6 +806,23 @@ fn immersion_page(
     let s = if v.immersion { "On" } else { "Off" };
     let w = text.width(s, 22.0);
     labels.push((inner.1 - 20.0 - w, *y + 37.0, s.into(), 22.0, INK));
+    *y += ROW_H + ROW_GAP;
+    // peek zones: the windows to your desk
+    chips.push((inner.0, *y, inner.1, *y + ROW_H, 14.0, WHITE));
+    hits.push(((inner.0, *y, inner.1, *y + ROW_H), Hit::PeekPage));
+    labels.push((inner.0 + 20.0, *y + 38.0, "Peek zones".into(), 24.0, INK));
+    let cur = if !v.peek {
+        "Off".to_string()
+    } else {
+        match v.zones {
+            0 => "None yet".into(),
+            1 => "1 zone".into(),
+            n => format!("{n} zones"),
+        }
+    };
+    let cw = text.width(&cur, 20.0);
+    labels.push((inner.1 - 56.0 - cw, *y + 37.0, cur, 20.0, GREY));
+    labels.push((inner.1 - 44.0, *y + 39.0, "›".into(), 30.0, INK));
     *y += ROW_H + ROW_GAP + 10.0;
     labels.push((inner.0 + 6.0, *y + 22.0, "LOOK".into(), 20.0, GREY));
     *y += 36.0;
@@ -1393,7 +1391,7 @@ mod tests {
         assert_eq!(img.len(), (MENU_W_PX * h * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::NewSession) && has(Hit::Recenter));
-        assert!(has(Hit::Close) && has(Hit::PeekPage));
+        assert!(has(Hit::Close) && has(Hit::ImmersionPage) && !has(Hit::PeekPage));
         assert!(has(Hit::Host("Studio".into())) && has(Hit::Session(0)));
         assert!(has(Hit::Delete(0)), "other sessions can be deleted");
         assert!(!has(Hit::Delete(1)), "not the one in use");
@@ -1415,7 +1413,7 @@ mod tests {
         v.immersion_page = true;
         let (_, _, hits) = render(&t, &v);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(has(Hit::ImmersionToggle) && has(Hit::Back));
+        assert!(has(Hit::ImmersionToggle) && has(Hit::PeekPage) && has(Hit::Back));
         assert!((0..crate::immersion::LOOKS.len()).all(|i| has(Hit::Look(i))));
         // the panel under the menu
         let mut v = view();
