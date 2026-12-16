@@ -397,6 +397,26 @@ impl Vr {
         )
     }
 
+    /// Side-by-side stereo: the texture's left half is shown to the left eye, its right half to
+    /// the right eye (Full immersion's surround, whose holes differ per eye).
+    pub fn set_side_by_side(&self, h: OverlayHandle, on: bool) -> Result<()> {
+        overlay_err(
+            call!(
+                self.overlay,
+                SetOverlayFlag(h, VROverlayFlags_VROverlayFlags_SideBySide_Parallel, on)
+            ),
+            "SetOverlayFlag",
+        )
+    }
+
+    /// Where each eye sits relative to the headset's pose (left, right), metres.
+    pub fn eye_offsets(&self) -> [[f32; 3]; 2] {
+        [EVREye_EVREye_Eye_Left, EVREye_EVREye_Eye_Right].map(|e| {
+            let m = call!(self.system, GetEyeToHeadTransform(e));
+            [m.m[0][3], m.m[1][3], m.m[2][3]]
+        })
+    }
+
     /// Upload a static RGBA image. Only for images that rarely change: each call allocates a
     /// shared-memory block in the compositor (see the module notes).
     pub fn set_raw_once(&self, h: OverlayHandle, rgba: &mut [u8], w: u32, hgt: u32) -> Result<()> {

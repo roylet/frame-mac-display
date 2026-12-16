@@ -24,3 +24,4 @@ v4l2r = "0.0.9"
 ash = "0.38"
 libloading = "0.8"
 fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

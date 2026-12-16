@@ -1818,6 +1818,11 @@ fn show(
     // Looking at a zone (since when), looking away (since when), and Room View asked on.
     let (mut look_since, mut away_since) = (None::<Instant>, None::<Instant>);
     let mut peeking = false;
+    // Full immersion (immersion.rs): the surround, while it's on; whether it turned Room View on;
+    // a failure to start it (not retried until it's switched on again).
+    let mut immersion: Option<crate::immersion::Immersion> = None;
+    let mut immersion_room_view = false;
+    let mut immersion_failed: Option<String> = None;
     unsafe {
         libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_quit as *const () as libc::sighandler_t);
@@ -2291,7 +2296,10 @@ fn show(
                 z.set_shown(&vr, layouts.peek);
                 // the faint outline: Room View peeks only, while Room View is on (camera
                 // windows have no borders); pointing at a zone always brings it up
-                z.set_outline(&vr, layouts.zone_outlines && room_view.is_on());
+                z.set_outline(
+                    &vr,
+                    layouts.zone_outlines && room_view.is_on() && !layouts.immersion,
+                );
                 if !layouts.peek {
                     continue;
                 }
@@ -2320,10 +2328,50 @@ fn show(
                 dirty_since.get_or_insert(Instant::now());
             }
             room_view.watch(layouts.peek && layouts.zone_outlines && !zones.is_empty());
+            // Full immersion: Room View on, the surround drawn around you with the zones as holes.
+            let immersed = layouts.peek && layouts.immersion && immersion_failed.is_none();
+            if immersed && immersion.is_none() {
+                match crate::immersion::Immersion::new(&vr, &gpu) {
+                    Ok(im) => {
+                        immersion = Some(im);
+                        if !peeking {
+                            room_view.peek();
+                            immersion_room_view = true;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("full immersion: {e:#}");
+                        immersion_failed = Some(format!("{e:#}"));
+                    }
+                }
+            } else if !immersed && let Some(im) = immersion.take() {
+                im.destroy(&vr, &gpu);
+                if immersion_room_view {
+                    room_view.unpeek();
+                    immersion_room_view = false;
+                }
+            }
+            if let Some(im) = immersion.as_mut() {
+                let places: Vec<_> = zones.iter().map(|z| z.place).collect();
+                if let Err(e) =
+                    im.tick(&vr, &gpu, &places, crate::art::dark(), layouts.surround_picture)
+                {
+                    warn!("full immersion: {e:#}");
+                    immersion_failed = Some(format!("{e:#}"));
+                    if let Some(im) = immersion.take() {
+                        im.destroy(&vr, &gpu);
+                    }
+                    if immersion_room_view {
+                        room_view.unpeek();
+                        immersion_room_view = false;
+                    }
+                }
+            }
             // Looking at a zone for a moment turns Room View on; looking away for a moment
             // turns it off (only if a peek turned it on). The dashboard being open doesn't
             // matter: on the Frame it's open whenever you use desktop windows.
             let looking = layouts.peek
+                && immersion.is_none()
                 && !zones.is_empty()
                 && vr.hmd_pose().is_some_and(|h| {
                     let (eye, dir) = peek::gaze(&h);
@@ -2391,6 +2439,19 @@ fn show(
                         peek_page = false;
                     }
                     MenuEvent::Tap(Hit::PeekPage) => peek_page = true,
+                    MenuEvent::Tap(Hit::ImmersionToggle) => {
+                        layouts.immersion = !layouts.immersion;
+                        if layouts.immersion {
+                            layouts.peek = true;
+                            immersion_failed = None; // try again
+                        }
+                        info!("full immersion {}", if layouts.immersion { "on" } else { "off" });
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::SurroundToggle) => {
+                        layouts.surround_picture = !layouts.surround_picture;
+                        dirty_since.get_or_insert(Instant::now());
+                    }
                     MenuEvent::Tap(Hit::OutlinesToggle) => {
                         layouts.zone_outlines = !layouts.zone_outlines;
                         dirty_since.get_or_insert(Instant::now());
@@ -2679,6 +2740,11 @@ fn show(
                 off_when_removed: layouts.off_when_removed,
                 zone_outlines: layouts.zone_outlines,
                 zone_windows: false,
+                immersion: layouts.immersion,
+                surround_picture: layouts.surround_picture,
+                surround_problem: immersion_failed
+                    .clone()
+                    .or_else(|| immersion.as_ref().and_then(|i| i.problem())),
                 window_problem: None,
                 battery: bat,
                 hosts: hosts.iter().map(|h| h.0.clone()).collect(),
@@ -2842,7 +2908,10 @@ fn show(
     for z in zones.drain(..) {
         z.destroy(&vr);
     }
-    // a peek that turned Room View on turns it off again
+    if let Some(im) = immersion.take() {
+        im.destroy(&vr, &gpu);
+    }
+    // a peek (or Full immersion) that turned Room View on turns it off again
     room_view.stop();
     layouts.menu = Some(menu.place);
     menu.destroy(&vr);

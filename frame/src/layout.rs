@@ -553,6 +553,14 @@ pub struct Layouts {
     /// windows, the default.
     #[serde(default)]
     pub zone_peek: bool,
+    /// Full immersion: Room View stays on and Frame Display hides the room except through the
+    /// peek zones, which become windows to the real desk (immersion.rs).
+    #[serde(default)]
+    pub immersion: bool,
+    /// Full immersion shows your own 360° picture (~/Pictures/frame-surround.jpg) instead of
+    /// the sky.
+    #[serde(default)]
+    pub surround_picture: bool,
 }
 
 fn yes() -> bool {
@@ -598,6 +606,8 @@ impl Default for Layouts {
             zone_outlines: true,
             off_when_removed: true,
             zone_peek: false,
+            immersion: false,
+            surround_picture: false,
         }
     }
 }

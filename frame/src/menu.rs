@@ -152,6 +152,11 @@ pub struct View {
     pub zone_outlines: bool,
     /// Zones are camera windows (else Room View peeks).
     pub zone_windows: bool,
+    /// Full immersion on, its surround is your picture (else the sky), and why the picture
+    /// can't be shown.
+    pub immersion: bool,
+    pub surround_picture: bool,
+    pub surround_problem: Option<String>,
     pub window_problem: Option<String>,
     /// Why Room View can't be switched (Steam's debug port, the dashboard), if it can't.
     pub peek_problem: Option<String>,
@@ -194,6 +199,10 @@ pub enum Hit {
     PeekPage,
     PeekToggle,
     OutlinesToggle,
+    /// Full immersion on/off (peek zones page).
+    ImmersionToggle,
+    /// Full immersion's surround: the sky or your own picture.
+    SurroundToggle,
     AddZone,
     ZonesToMe,
     /// The version row: install the newer release, or check again.
@@ -661,7 +670,27 @@ fn peek_page(
         v.peek,
         Hit::PeekToggle,
     );
-    if !v.zone_windows {
+    row(
+        chips,
+        hits,
+        labels,
+        "Full immersion",
+        if v.immersion { "On" } else { "Off" },
+        v.immersion,
+        Hit::ImmersionToggle,
+    );
+    if v.immersion {
+        row(
+            chips,
+            hits,
+            labels,
+            "Surround",
+            if v.surround_picture { "My picture" } else { "Sky" },
+            false,
+            Hit::SurroundToggle,
+        );
+    }
+    if !v.zone_windows && !v.immersion {
         row(
             chips,
             hits,
@@ -703,12 +732,15 @@ fn peek_page(
         *y += 26.0;
     };
     note("Put a zone over your keyboard or mouse.", GREY);
-    if v.zone_windows {
+    if v.immersion {
+        note("Full immersion: the room shows only", GREY);
+        note("through your zones.", GREY);
+    } else if v.zone_windows {
         note("Each zone is a live window to the room.", GREY);
     } else {
         note("Look at it and the room shows (Room View).", GREY);
     }
-    if v.zone_windows {
+    if v.zone_windows || v.immersion {
         note("Point at a zone to see its edges.", GREY);
     } else {
         note("Outlines show while Room View is on.", GREY);
@@ -723,6 +755,12 @@ fn peek_page(
         && let Some(p) = &v.peek_problem
     {
         note(&format!("Can't switch Room View: {p}"), [200.0, 60.0, 70.0]);
+    }
+    if v.immersion
+        && v.surround_picture
+        && let Some(p) = &v.surround_problem
+    {
+        note(p, [200.0, 60.0, 70.0]);
     }
     *y += 14.0;
     let bh = 74.0;
@@ -1126,6 +1164,9 @@ mod tests {
             zones: 2,
             zone_outlines: true,
             zone_windows: false,
+            immersion: false,
+            surround_picture: false,
+            surround_problem: None,
             window_problem: None,
             peek_problem: None,
             update: "Update to v9.9.9".into(),
