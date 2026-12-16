@@ -112,5 +112,23 @@ pub const ENTRIES: [Entry; 90] = [
 
 /// Where Poly Haven serves a photo's tonemapped JPG.
 pub fn url(id: &str) -> String {
-    format!("https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%%20JPG/{id}.jpg")
+    format!("https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/{id}.jpg")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_are_poly_havens() {
+        // (as checked by hand: a literal "%%20" here once made every download fail with 400)
+        assert_eq!(
+            url("lilienstein"),
+            "https://dl.polyhaven.org/file/ph-assets/HDRIs/extra/Tonemapped%20JPG/lilienstein.jpg"
+        );
+        for e in &ENTRIES {
+            assert!(e.tab < TABS.len(), "{}", e.id);
+            assert!(e.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{}", e.id);
+        }
+    }
 }
