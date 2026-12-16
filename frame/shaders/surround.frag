@@ -7,13 +7,16 @@
 // eye's. A pixel is a point P on the face; if the line from that eye to P passes through a zone
 // (in front of the face), the pixel is see-through, so the zone shows the real room, exactly
 // lined up for each eye. The zone's inner edge fades over `feather` metres.
+// Two modes (ctr.w): 0 draws the face's look into its stored "base" image (once, the costly
+// part); 1 draws what's shown: the base, with the holes cut for each eye (often, cheap).
+layout(set = 0, binding = 0) uniform sampler2D base;
 layout(push_constant) uniform Push {
     vec4 fc;   // the face's centre; w: number of zones (0..4)
     vec4 fx;   // from the centre to the face's right edge; w: feather (metres)
     vec4 fy;   // from the centre to the face's top edge; w: the look (see LOOKS in immersion.rs)
     vec4 eye0; // left eye
     vec4 eye1; // right eye
-    vec4 ctr;  // the box's centre (the look is seen from here)
+    vec4 ctr;  // the box's centre (the look is seen from here); w: mode
     float z[36]; // per zone: centre, half width vector, half height vector (9 floats)
 } pc;
 layout(location = 0) in vec2 uv;
@@ -205,6 +208,13 @@ vec3 look(vec3 d, int k) {
 }
 
 void main() {
+    if (pc.ctr.w < 0.5) {
+        // the base: the whole face, the same for both eyes
+        vec3 p = pc.fc.xyz + (uv.x * 2.0 - 1.0) * pc.fx.xyz + (1.0 - uv.y * 2.0) * pc.fy.xyz;
+        vec3 dir = normalize(p - pc.ctr.xyz);
+        color = vec4(clamp(look(dir, int(pc.fy.w + 0.5)), 0.0, 1.0), 1.0);
+        return;
+    }
     bool right = uv.x >= 0.5;
     float u = right ? uv.x * 2.0 - 1.0 : uv.x * 2.0;
     vec3 p = pc.fc.xyz + (u * 2.0 - 1.0) * pc.fx.xyz + (1.0 - uv.y * 2.0) * pc.fy.xyz;
@@ -232,9 +242,5 @@ void main() {
         alpha = min(alpha, a * a * (3.0 - 2.0 * a));
     }
 
-    vec3 dir = normalize(p - pc.ctr.xyz);
-    int k = int(pc.fy.w + 0.5);
-    vec3 rgb;
-    rgb = look(dir, k);
-    color = vec4(clamp(rgb, 0.0, 1.0), alpha);
+    color = vec4(texture(base, vec2(u, uv.y)).rgb, alpha);
 }

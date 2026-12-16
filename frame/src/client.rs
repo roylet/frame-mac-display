@@ -1887,6 +1887,7 @@ fn show(
     let (mut shown, mut stat_t, mut dirty_since) = (0u32, Instant::now(), None::<Instant>);
 
     let mut last_tick = Instant::now();
+    let mut loop_ms: Vec<f32> = Vec::new();
     let result = (|| -> Result<()> {
         loop {
             let frame_dt = last_tick.elapsed().as_secs_f32().min(0.1);
@@ -1911,6 +1912,9 @@ fn show(
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("network thread ended"),
             }
             batch.extend(events.try_iter());
+            let work_t = Instant::now();
+            // (where a slow pass spent its time: logged when one takes over 100 ms)
+            let mut marks: Vec<(&str, Instant)> = Vec::with_capacity(16);
             for ev in batch {
                 match ev {
                     NetEvent::SelectSession(p) => mac_pick = Some(p),
@@ -2061,6 +2065,7 @@ fn show(
                     }
                 }
             }
+            marks.push(("events", Instant::now()));
             let mut arrange = false;
             for i in 0..screens.len() {
                 screens[i].check_stuck(&ctl);
@@ -2285,6 +2290,7 @@ fn show(
                     z.set_place(&vr, p);
                 }
             }
+            marks.push(("screens", Instant::now()));
             // Peek zones: the active session's, shown while peek is on.
             if zones_for != Some(layouts.active) {
                 for z in zones.drain(..) {
@@ -2331,9 +2337,12 @@ fn show(
                 dirty_since.get_or_insert(Instant::now());
             }
             room_view.watch(false); // (it showed outlines while Room View was on; they're gone)
+            marks.push(("zones", Instant::now()));
             // Full immersion: Room View on, the surround drawn around you with the zones as holes.
             // (peek zones off: still immersed, just no holes)
-            let immersed = layouts.immersion && immersion_failed.is_none();
+            // (part of the session: only while connected)
+            let connected = matches!(conn, Conn::Connected(_));
+            let immersed = connected && layouts.immersion && immersion_failed.is_none();
             if immersed && immersion.is_none() {
                 match crate::immersion::Immersion::new(&vr, &gpu) {
                     Ok(im) => {
@@ -2375,6 +2384,7 @@ fn show(
                     }
                 }
             }
+            marks.push(("immersion", Instant::now()));
             // Looking at a zone for a moment turns Room View on; looking away for a moment
             // turns it off (only if a peek turned it on). The dashboard being open doesn't
             // matter: on the Frame it's open whenever you use desktop windows.
@@ -2415,6 +2425,7 @@ fn show(
                     }
                 }
             }
+            marks.push(("gaze", Instant::now()));
             // The menu panel.
             let mut want_connect = false;
             let mut want_disconnect: Option<&str> = None;
@@ -2434,12 +2445,13 @@ fn show(
                 _ => {}
             }
             // the panel comes and goes with Full immersion
-            if layouts.immersion && panel.is_none() {
+            let immersed_now = immersion.is_some();
+            if immersed_now && panel.is_none() {
                 match Menu::new_panel(&vr, &menu) {
                     Ok(p) => panel = Some(p),
                     Err(e) => warn!("immersion panel: {e:#}"),
                 }
-            } else if !layouts.immersion
+            } else if !immersed_now
                 && let Some(p) = panel.take()
             {
                 p.destroy(&vr);
@@ -2474,7 +2486,7 @@ fn show(
                     }
                     MenuEvent::Tap(Hit::Look(i)) => {
                         layouts.look = i;
-                        if !layouts.immersion {
+                        if !layouts.immersion && matches!(conn, Conn::Connected(_)) {
                             layouts.immersion = true;
                             immersion_failed = None;
                         }
@@ -2497,6 +2509,9 @@ fn show(
                         immersion_page = false;
                         menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
                     }
+                    // (part of the session: connect first)
+                    MenuEvent::Tap(Hit::ImmersionToggle)
+                        if !matches!(conn, Conn::Connected(_)) => {}
                     MenuEvent::Tap(Hit::ImmersionToggle) => {
                         layouts.immersion = !layouts.immersion;
                         if layouts.immersion {
@@ -2670,6 +2685,7 @@ fn show(
                     }
                 }
             }
+            marks.push(("menu-input", Instant::now()));
             // The headset taken off for a while: disconnect (the Mac gets its windows and
             // screens back); put on again: reconnect.
             if layouts.off_when_removed && worn_checked.elapsed() >= Duration::from_millis(500) {
@@ -2757,6 +2773,7 @@ fn show(
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
+            marks.push(("connection", Instant::now()));
             // light or dark: the setting, else the Mac's, else the headset's, else the clock
             if theme_checked.elapsed() > Duration::from_secs(1) {
                 theme_checked = Instant::now();
@@ -2786,6 +2803,7 @@ fn show(
                 bat_checked = Instant::now();
                 bat = battery();
             }
+            marks.push(("theme+battery", Instant::now()));
             let update_state = updater.state();
             let view = View {
                 peek_page,
@@ -2842,11 +2860,13 @@ fn show(
                     ),
                 },
             };
+            marks.push(("view", Instant::now()));
             menu.update(&vr, &view);
             if let Some(p) = panel.as_mut() {
                 p.update(&vr, &view);
                 p.follow(&vr, &menu);
             }
+            marks.push(("menu-draw", Instant::now()));
             let busy = menu.dragging()
                 || group.is_some()
                 || icon_drag.is_some()
@@ -2946,19 +2966,52 @@ fn show(
                 }
                 dirty_since.get_or_insert(Instant::now());
             }
+            marks.push(("arrange", Instant::now()));
             if dirty_since.is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
                 layouts.save();
                 dirty_since = None;
                 // the screens moved: arrange the Mac's displays the same way
                 send_arrangement(&screens, &vr, &ctl);
             }
-            if stat_t.elapsed() >= Duration::from_secs(10) && !screens.is_empty() {
+            marks.push(("save", Instant::now()));
+            // how long each pass works (not counting the wait for the network): a slow pass
+            // holds up the next picture of every screen
+            loop_ms.push(work_t.elapsed().as_secs_f32() * 1000.0);
+            if work_t.elapsed() > Duration::from_millis(100) {
+                let mut prev = work_t;
+                let parts: Vec<String> = marks
+                    .iter()
+                    .map(|(name, t)| {
+                        let ms = t.duration_since(prev).as_secs_f32() * 1000.0;
+                        prev = *t;
+                        format!("{name} {ms:.0}")
+                    })
+                    .filter(|p| !p.ends_with(" 0"))
+                    .collect();
+                warn!(
+                    "slow pass: {:.0} ms ({})",
+                    work_t.elapsed().as_secs_f32() * 1000.0,
+                    parts.join(", ")
+                );
+            }
+            if stat_t.elapsed() >= Duration::from_secs(10)
+                && !screens.is_empty()
+                && !loop_ms.is_empty()
+            {
+                loop_ms.sort_by(f32::total_cmp);
+                let at = |q: f32| loop_ms[((loop_ms.len() - 1) as f32 * q) as usize];
                 info!(
-                    "{} screens, {:.1} frames/s shown",
+                    "{} screens, {:.1} frames/s shown; each pass {:.1} ms (p95 {:.1}, max {:.1})",
                     screens.len(),
-                    shown as f32 / stat_t.elapsed().as_secs_f32()
+                    shown as f32 / stat_t.elapsed().as_secs_f32(),
+                    at(0.5),
+                    at(0.95),
+                    at(1.0)
                 );
                 (shown, stat_t) = (0, Instant::now());
+                loop_ms.clear();
+            } else if loop_ms.len() > 20_000 {
+                loop_ms.clear();
             }
         }
     })();

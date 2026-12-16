@@ -5,6 +5,7 @@
 //! The panel is one raw image, redrawn only when what it shows changes (raw uploads are costly
 //! for the compositor) and at most a few times a second.
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -279,12 +280,23 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         labels.push((inner.1 - 72.0 - bw, y + HEADER_H / 2.0 + 10.0, s, 26.0, col));
         right_edge = inner.1 - 72.0 - bw - 14.0;
     }
-    // the quick toggle for Full immersion
-    let qw = text.width("Immerse", 22.0) + 32.0;
+    // the quick toggle for Full immersion (only while connected: otherwise, Connect)
+    let (qs, qfill, qhit) = match &v.conn {
+        Conn::Connected(_) => (
+            "Immerse",
+            if v.immersion { MINT } else { WHITE },
+            Some(Hit::ImmersionToggle),
+        ),
+        Conn::Idle => ("Connect", SKY, Some(Hit::Main)),
+        _ => ("Connecting…", WHITE, None),
+    };
+    let qw = text.width(qs, 22.0) + 32.0;
     let q = (right_edge - qw, y + 14.0, right_edge, y + HEADER_H - 14.0);
-    chips.push((q.0, q.1, q.2, q.3, 18.0, if v.immersion { MINT } else { WHITE }));
-    labels.push((q.0 + 16.0, q.3 - 15.0, "Immerse".into(), 22.0, INK));
-    hits.push((q, Hit::ImmersionToggle));
+    chips.push((q.0, q.1, q.2, q.3, 18.0, qfill));
+    labels.push((q.0 + 16.0, q.3 - 15.0, qs.into(), 22.0, INK));
+    if let Some(h) = qhit {
+        hits.push((q, h));
+    }
     labels.push((
         inner.0 + 54.0,
         y + HEADER_H / 2.0 + 11.0,
@@ -793,17 +805,22 @@ fn immersion_page(
     use crate::immersion::LOOKS;
     labels.push((inner.0 + 6.0, *y + 22.0, "IMMERSION".into(), 20.0, GREY));
     *y += 36.0;
-    chips.push((
-        inner.0,
-        *y,
-        inner.1,
-        *y + ROW_H,
-        14.0,
-        if v.immersion { MINT } else { WHITE },
-    ));
-    hits.push(((inner.0, *y, inner.1, *y + ROW_H), Hit::ImmersionToggle));
-    labels.push((inner.0 + 20.0, *y + 38.0, "Full immersion".into(), 24.0, INK));
-    let s = if v.immersion { "On" } else { "Off" };
+    // immersion is part of a session: connect first
+    let (name, s, fill, hit) = match &v.conn {
+        Conn::Connected(_) => (
+            "Full immersion",
+            if v.immersion { "On" } else { "Off" },
+            if v.immersion { MINT } else { WHITE },
+            Some(Hit::ImmersionToggle),
+        ),
+        Conn::Idle => ("Connect to immerse", "", SKY, Some(Hit::Main)),
+        _ => ("Connecting…", "", WHITE, None),
+    };
+    chips.push((inner.0, *y, inner.1, *y + ROW_H, 14.0, fill));
+    if let Some(h) = hit {
+        hits.push(((inner.0, *y, inner.1, *y + ROW_H), h));
+    }
+    labels.push((inner.0 + 20.0, *y + 38.0, name.into(), 24.0, INK));
     let w = text.width(s, 22.0);
     labels.push((inner.1 - 20.0 - w, *y + 37.0, s.into(), 22.0, INK));
     *y += ROW_H + ROW_GAP;
@@ -1133,10 +1150,58 @@ fn settings_page(
 }
 
 /// The panel in VR.
+/// Draws a menu's images on a thread of its own: drawing takes tens of milliseconds, and the
+/// main loop (every screen's next picture) mustn't wait for it.
+struct Drawer {
+    tx: mpsc::Sender<View>,
+    rx: mpsc::Receiver<Drawn>,
+}
+
+/// A finished drawing: the view it shows, the image, its height, and its tappable areas.
+type Drawn = (View, Vec<u8>, u32, Vec<(Rect, Hit)>);
+
+impl Drawer {
+    fn start(panel: bool) -> Self {
+        let (tx, jobs) = mpsc::channel::<View>();
+        let (done, rx) = mpsc::channel::<Drawn>();
+        let name = if panel { "panel-draw" } else { "menu-draw" };
+        let _ = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let text = Text::new();
+                // (the sender gone: the menu was destroyed)
+                while let Ok(mut v) = jobs.recv() {
+                    // only the newest view matters
+                    while let Ok(newer) = jobs.try_recv() {
+                        v = newer;
+                    }
+                    let t0 = Instant::now();
+                    let (img, h, hits) = if panel {
+                        render_panel(&text, &v)
+                    } else {
+                        render(&text, &v)
+                    };
+                    if t0.elapsed() > Duration::from_millis(100) {
+                        tracing::warn!(
+                            "{name}: {:.0} ms to draw",
+                            t0.elapsed().as_secs_f32() * 1000.0
+                        );
+                    }
+                    if done.send((v, img, h, hits)).is_err() {
+                        break;
+                    }
+                }
+            });
+        Drawer { tx, rx }
+    }
+}
+
 pub struct Menu {
     pub overlay: OverlayHandle,
     pub place: Placement,
-    text: Text,
+    drawer: Drawer,
+    /// The view being drawn now (one at a time).
+    asked: Option<View>,
     hits: Vec<(Rect, Hit)>,
     h_px: u32,
     shown: Option<View>,
@@ -1169,7 +1234,8 @@ impl Menu {
         let mut m = Menu {
             overlay,
             place,
-            text: Text::new(),
+            drawer: Drawer::start(false),
+            asked: None,
             hits: Vec::new(),
             h_px: 0,
             shown: None,
@@ -1190,7 +1256,8 @@ impl Menu {
         Ok(Menu {
             overlay,
             place: under.place,
-            text: Text::new(),
+            drawer: Drawer::start(true),
+            asked: None,
             hits: Vec::new(),
             h_px: 0,
             shown: None,
@@ -1235,28 +1302,42 @@ impl Menu {
     }
 
     /// Redraw if what it shows changed (throttled), and show it.
+    /// Show what `v` says: drawn on the menu's own thread (throttled), uploaded here once
+    /// it's ready (a millisecond or two).
     pub fn update(&mut self, vr: &Vr, v: &View) {
-        if self.shown.as_ref() == Some(v) || self.last_upload.elapsed() < Duration::from_millis(250)
+        match self.drawer.rx.try_recv() {
+            Ok((view, mut img, h, hits)) => {
+                self.asked = None;
+                if vr
+                    .set_raw_once(self.overlay, &mut img, MENU_W_PX, h)
+                    .is_ok()
+                {
+                    if h != self.h_px {
+                        let _ = vr.enable_mouse(self.overlay, MENU_W_PX as f32, h as f32);
+                        self.h_px = h;
+                    }
+                    self.hits = hits;
+                    self.shown = Some(view);
+                    self.last_upload = Instant::now();
+                    let _ = vr.show(self.overlay);
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // the drawing thread is gone: start another
+                tracing::warn!("menu drawing stopped; starting again");
+                self.drawer = Drawer::start(self.panel);
+                self.asked = None;
+            }
+        }
+        if self.asked.is_some()
+            || self.shown.as_ref() == Some(v)
+            || self.last_upload.elapsed() < Duration::from_millis(250)
         {
             return;
         }
-        let (mut img, h, hits) = if self.panel {
-            render_panel(&self.text, v)
-        } else {
-            render(&self.text, v)
-        };
-        if vr
-            .set_raw_once(self.overlay, &mut img, MENU_W_PX, h)
-            .is_ok()
-        {
-            if h != self.h_px {
-                let _ = vr.enable_mouse(self.overlay, MENU_W_PX as f32, h as f32);
-                self.h_px = h;
-            }
-            self.hits = hits;
-            self.shown = Some(v.clone());
-            self.last_upload = Instant::now();
-            let _ = vr.show(self.overlay);
+        if self.drawer.tx.send(v.clone()).is_ok() {
+            self.asked = Some(v.clone());
         }
     }
 

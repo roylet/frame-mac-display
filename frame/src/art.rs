@@ -106,6 +106,23 @@ pub fn paint(w: u32, h: u32, chips: &[Chip], segs: &[Seg], shadow: f32, border: 
         .iter()
         .map(|g| ink_on(fill_at(chips, (g.0 + g.2) / 2.0, (g.1 + g.3) / 2.0)))
         .collect();
+    // Each shape only touches pixels within a pixel of its own box (further out its coverage
+    // is exactly 0), so it's tested only there: the same image, many times faster.
+    let near = |px: f32, py: f32, (x0, y0, x1, y1): (f32, f32, f32, f32), m: f32| {
+        px >= x0 - m && px <= x1 + m && py >= y0 - m && py <= y1 + m
+    };
+    let fills: Vec<[f32; 3]> = chips.iter().map(|c| themed(c.5)).collect();
+    let seg_box: Vec<(f32, f32, f32, f32)> = segs
+        .iter()
+        .map(|g| {
+            (
+                g.0.min(g.2) - g.4,
+                g.1.min(g.3) - g.4,
+                g.0.max(g.2) + g.4,
+                g.1.max(g.3) + g.4,
+            )
+        })
+        .collect();
     let mut img = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
@@ -121,15 +138,21 @@ pub fn paint(w: u32, h: u32, chips: &[Chip], segs: &[Seg], shadow: f32, border: 
                 a = na;
             };
             for ch in chips {
-                over(INK, cov(rrect(px - shadow, py - shadow, ch)));
+                if near(px - shadow, py - shadow, (ch.0, ch.1, ch.2, ch.3), 1.0) {
+                    over(INK, cov(rrect(px - shadow, py - shadow, ch)));
+                }
             }
-            for ch in chips {
-                let d = rrect(px, py, ch);
-                over(INK, cov(d));
-                over(themed(ch.5), cov(d + border));
+            for (ch, &fill) in chips.iter().zip(&fills) {
+                if near(px, py, (ch.0, ch.1, ch.2, ch.3), 1.0) {
+                    let d = rrect(px, py, ch);
+                    over(INK, cov(d));
+                    over(fill, cov(d + border));
+                }
             }
-            for (&g, &ink) in segs.iter().zip(&seg_ink) {
-                over(ink, cov(seg_d(px, py, g)));
+            for ((&g, &ink), &b) in segs.iter().zip(&seg_ink).zip(&seg_box) {
+                if near(px, py, b, 1.0) {
+                    over(ink, cov(seg_d(px, py, g)));
+                }
             }
             let o = ((y * w + x) * 4) as usize;
             img[o..o + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8]);
