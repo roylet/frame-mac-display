@@ -48,6 +48,23 @@ pub struct Vr {
     pub overlay: &'static VR_IVROverlay_FnTable,
     pub compositor: &'static VR_IVRCompositor_FnTable,
     pub settings: &'static SettingsTable,
+    chaperone: &'static ChaperoneSetupTable,
+}
+
+/// The start of `IVRChaperoneSetup_007`'s function table (openvr_capi.h), as far as the live
+/// bounds: the only one used. The rest would change the play space, which this app never does.
+#[repr(C)]
+struct ChaperoneSetupTable {
+    _before: [usize; 5],
+    live_bounds: unsafe extern "C" fn(*mut HmdQuad_t, *mut u32) -> bool,
+}
+
+/// Four corners of a wall of the play space's boundary (openvr_capi.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_snake_case)]
+struct HmdQuad_t {
+    vCorners: [HmdVector3_t; 4],
 }
 
 /// `IVRSettings_003`'s function table (openvr_capi.h; the generated bindings leave it out).
@@ -178,6 +195,8 @@ impl Vr {
             let overlay = &*(table(IVROverlay_Version)? as *const VR_IVROverlay_FnTable);
             let compositor = &*(table(IVRCompositor_Version)? as *const VR_IVRCompositor_FnTable);
             let settings = &*(table(IVRSettings_Version)? as *const SettingsTable);
+            let chaperone =
+                &*(table(IVRChaperoneSetup_Version)? as *const ChaperoneSetupTable);
             let shutdown = *shutdown;
             Ok(Vr {
                 _lib: lib,
@@ -186,6 +205,7 @@ impl Vr {
                 overlay,
                 compositor,
                 settings,
+                chaperone,
             })
         }
     }
@@ -294,6 +314,36 @@ impl Vr {
         call!(self.system, GetRawZeroPoseToStandingAbsoluteTrackingPose())
     }
 
+    /// SteamVR's id for the play space it's tracking in (see space.rs).
+    pub fn universe_id(&self) -> Option<u64> {
+        let mut e = 0;
+        let id = call!(
+            self.system,
+            GetUint64TrackedDeviceProperty(
+                0,
+                ETrackedDeviceProperty_ETrackedDeviceProperty_Prop_CurrentUniverseId_Uint64,
+                &mut e
+            )
+        );
+        (e == 0).then_some(id)
+    }
+
+    /// The play space's boundary as SteamVR has it now: its floor corners in standing space, in
+    /// the order they were drawn (empty: no boundary).
+    pub fn live_bounds(&self) -> Vec<[f32; 3]> {
+        let mut n = 0u32;
+        unsafe { (self.chaperone.live_bounds)(ptr::null_mut(), &mut n) };
+        if n == 0 || n > 4096 {
+            return Vec::new();
+        }
+        let mut quads: Vec<HmdQuad_t> = vec![unsafe { std::mem::zeroed() }; n as usize];
+        if !unsafe { (self.chaperone.live_bounds)(quads.as_mut_ptr(), &mut n) } {
+            return Vec::new();
+        }
+        quads.truncate(n as usize);
+        quads.iter().map(|q| q.vCorners[0].v).collect()
+    }
+
     pub fn create_overlay(&self, key: &str, name: &str) -> Result<OverlayHandle> {
         let k = CString::new(key)?;
         let n = CString::new(name)?;
@@ -334,6 +384,69 @@ impl Vr {
     /// Whether the laser is on this overlay right now.
     pub fn is_hover_target(&self, h: OverlayHandle) -> bool {
         call!(self.overlay, IsHoverTargetOverlay(h))
+    }
+
+    /// Another app's overlay by its key (Steam's windows: see steam_window.rs), if it exists.
+    pub fn find_overlay(&self, key: &str) -> Option<OverlayHandle> {
+        let k = CString::new(key).ok()?;
+        let mut h: OverlayHandle = 0;
+        let e = call!(self.overlay, FindOverlay(k.as_ptr() as *mut _, &mut h));
+        (e == 0 && h != 0).then_some(h)
+    }
+
+    pub fn overlay_visible(&self, h: OverlayHandle) -> bool {
+        call!(self.overlay, IsOverlayVisible(h))
+    }
+
+    /// The overlay's mouse area in its own units (Steam's windows: pixels): its aspect.
+    pub fn overlay_mouse_scale(&self, h: OverlayHandle) -> Option<[f32; 2]> {
+        let mut v = HmdVector2_t { v: [0.0; 2] };
+        (call!(self.overlay, GetOverlayMouseScale(h, &mut v)) == 0).then_some(v.v)
+    }
+
+    pub fn overlay_width(&self, h: OverlayHandle) -> Option<f32> {
+        let mut w = 0.0;
+        (call!(self.overlay, GetOverlayWidthInMeters(h, &mut w)) == 0).then_some(w)
+    }
+
+    /// Where any overlay is, in ROOM space: placed in the room, or on a tracked device (the
+    /// headset, a controller). None for the kinds SteamVR places itself (dashboard tabs, ...).
+    /// Read-only.
+    pub fn overlay_pose(&self, h: OverlayHandle) -> Option<(HmdMatrix34_t, &'static str)> {
+        let mut kind = 0;
+        if call!(self.overlay, GetOverlayTransformType(h, &mut kind)) != 0 {
+            return None;
+        }
+        const ABSOLUTE: u32 = VROverlayTransformType_VROverlayTransformType_VROverlayTransform_Absolute as u32;
+        const ON_DEVICE: u32 =
+            VROverlayTransformType_VROverlayTransformType_VROverlayTransform_TrackedDeviceRelative as u32;
+        match kind as u32 {
+            ABSOLUTE => {
+                let mut origin = 0;
+                let mut m: HmdMatrix34_t = unsafe { std::mem::zeroed() };
+                if call!(self.overlay, GetOverlayTransformAbsolute(h, &mut origin, &mut m)) != 0 {
+                    return None;
+                }
+                Some(match origin {
+                    ROOM => (m, "room"),
+                    // standing (or seated) space → raw
+                    _ => (mul34(&invert34(&self.raw_to_standing()), &m), "standing"),
+                })
+            }
+            ON_DEVICE => {
+                let mut dev = 0;
+                let mut m: HmdMatrix34_t = unsafe { std::mem::zeroed() };
+                if call!(
+                    self.overlay,
+                    GetOverlayTransformTrackedDeviceRelative(h, &mut dev, &mut m)
+                ) != 0
+                {
+                    return None;
+                }
+                Some((mul34(&self.device_pose(dev)?, &m), "on a device"))
+            }
+            _ => None,
+        }
     }
 
     pub fn dashboard_visible(&self) -> bool {
@@ -522,6 +635,30 @@ pub fn in_front_of(hmd: &HmdMatrix34_t, dist: f32) -> HmdMatrix34_t {
             [x[2], 0.0, z[2], cz],
         ],
     }
+}
+
+/// `a` then `b` (rigid 3×4 transforms): a·b.
+pub fn mul34(a: &HmdMatrix34_t, b: &HmdMatrix34_t) -> HmdMatrix34_t {
+    let mut m = [[0.0f32; 4]; 3];
+    for (r, row) in m.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (0..3).map(|k| a.m[r][k] * b.m[k][c]).sum::<f32>()
+                + if c == 3 { a.m[r][3] } else { 0.0 };
+        }
+    }
+    HmdMatrix34_t { m }
+}
+
+/// The inverse of a rigid transform.
+pub fn invert34(a: &HmdMatrix34_t) -> HmdMatrix34_t {
+    let mut m = [[0.0f32; 4]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            m[r][c] = a.m[c][r];
+        }
+        m[r][3] = -(0..3).map(|k| a.m[k][r] * a.m[k][3]).sum::<f32>();
+    }
+    HmdMatrix34_t { m }
 }
 
 pub fn null_mut() -> *mut std::ffi::c_void {

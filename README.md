@@ -105,9 +105,29 @@ Everything is done with the laser: the controller buttons on their own (pointing
 don't reach the app.
 - **Computer:** the Macs found on your network.
 - **Session:** a saved setup: where every screen goes, plus how many virtual displays the Mac
-  has and which are portrait. Pick one, or **New session**, then **Connect**. Tapping another
-  session while connected switches to it. × deletes a session (tap twice).
-- **Bring screens to me:** every screen comes back in front of you, if any got lost.
+  has and which are portrait (and where the menu goes: it goes back there whenever the session
+  starts). The main page shows the one picked; tap it for **Sessions**, the
+  whole list (this play space's first, then the unlinked ones, then other spaces'). Pick one, or
+  **New session**, then **Connect**. Tapping another session while connected switches to it.
+  The pencil renames a session; × deletes it (tap twice, or confirm if it belongs to a play
+  space).
+- **★ Play spaces:** star a session to link it to the SteamVR play space you're standing in.
+  Whenever you enter that space, the session opens by itself with everything where it was in
+  the real room, also after the headset slept or restarted. Star another session in another
+  space, and walking between them switches. Point at a star to see what tapping it does.
+  - Starring needs a play space you're inside (unstarring works anywhere).
+  - One session per space: starring another one there asks before it takes the star over.
+  - SteamVR needs a moment to recognise a space (look around), and only knows ones you've set
+    up. It has no names for them, so the menu numbers them.
+  - Opening a linked session somewhere else arranges it around you, without changing how it's
+    arranged in its own space.
+  - If you set a space up again (draw a new boundary), SteamVR makes it a new space; its
+    session moves to it by itself (SteamVR's tracker log says which space the new one
+    replaced). If the screens aren't where you want them, arrange them once.
+  - After you disconnect by hand, entering a space only picks its session: tap **Connect**.
+- **Bring to me:** every screen comes back in front of you, if any got lost.
+- **Move all:** hold it and drag: the screens, peek zones and the menu move together, like the
+  move-all button under a screen.
 - **Presets:** Wrap around, Flat wall, Two rows, Side stacks, Overhead. Each adapts to how many
   screens you have, with the Mac's display in the middle. While a preset is on, adding or
   removing a screen re-arranges them; moving one yourself switches back to arranging by hand.
@@ -141,6 +161,13 @@ Room View is switched by pressing the dashboard's Room View button through Steam
 port (127.0.0.1:8080, open on the Frame). Test it with `frame-display peek` (shows the state) or
 `frame-display peek on|off`; `frame-display peek gaze` prints where you're looking relative to
 each zone for 30 s.
+
+**Leaving your play space:** step over its boundary and the screens, the peek zones and Full
+immersion's surround all hide, so you see the real room. The menu hides too, and comes to Steam
+every time you open it, wherever that is: under Steam's bar (beside a Steam desktop window), with
+the restore icon next to it (also after you've brought the screens out with you). Step back in and everything is where it was. To have the screens with you out there,
+tap the icon (or **Bring to me**); to be immersed out there, switch immersion off and
+on again. `frame-display steamwin` prints which Steam windows are open and where (read-only).
 
 **Headset only:** while **Show Mac Display in Headset** is on and the headset is connected,
 the Mac's own screens go dark: external monitors and Sidecar are disconnected as if unplugged,

@@ -601,6 +601,16 @@ impl Immersion {
         })
     }
 
+    /// Open up to the real room (Room View stays on behind it): everything hidden until the
+    /// next `tick`, which draws it all afresh around you.
+    pub fn open(&mut self, vr: &Vr) {
+        for &h in self.overlays.iter().chain(&self.window_overlays) {
+            vr.hide(h);
+        }
+        self.shown = false;
+        self.base_for = None;
+    }
+
     fn place_faces(&self, vr: &Vr) {
         for (k, &h) in self.overlays.iter().enumerate() {
             let (off, x, y, z) = face_axes(k);

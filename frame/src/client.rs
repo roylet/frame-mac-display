@@ -20,13 +20,14 @@ use anyhow::{Context, Result, bail};
 use proto::{ClientMsg, DisplayInfo, HostMsg, MouseButton};
 use tracing::{info, warn};
 
-use crate::menu::{Conn, Hit, Menu, MenuEvent, View};
+use crate::menu::{Conn, Hit, Menu, MenuEvent, SessionRow, Star, Typing, View};
 
 use crate::codec::{self, Codec, Decoder};
 use crate::gpu::{Converter, Gpu, Nv12Layout};
 use crate::layout::{self, Layouts, Placement};
 use crate::openvr::{OverlayHandle, Vr, sys};
 use crate::peek::{self, RoomView, Zone, ZoneAction};
+use crate::space;
 
 const BAR_PX: (u32, u32) = (1176, 72);
 const BAR_W_M: f32 = 0.575;
@@ -60,6 +61,8 @@ const STICK_LIFT: f32 = 0.006;
 const GROUP_NUDGE_M: f32 = 0.0015;
 /// Tap × twice within this time to remove a display.
 const REMOVE_CONFIRM: Duration = Duration::from_secs(2);
+/// How long the menu says what starring a session did.
+const NOTE_FOR: Duration = Duration::from_secs(12);
 
 enum NetEvent {
     Connected(String),
@@ -1685,6 +1688,14 @@ fn place_stash(vr: &Vr, stash: OverlayHandle, pos: [f32; 3]) {
     let _ = vr.set_transform(stash, &p.transform());
 }
 
+/// Where the restore icon goes beside the menu, out of the play space.
+fn icon_beside(menu: &Placement) -> [f32; 3] {
+    let m = menu
+        .pose([-(crate::menu::MENU_W_M / 2.0 + STASH_W_M / 2.0 + 0.02), 0.0, 0.0])
+        .m;
+    [0, 1, 2].map(|i| m[i][3])
+}
+
 struct GroupDrag {
     device: u32,
     /// Controller position and heading when the drag started.
@@ -1837,6 +1848,10 @@ fn show(
         libc::signal(libc::SIGINT, on_quit as *const () as libc::sighandler_t);
     }
     let mut hosts: Vec<(String, SocketAddr)> = Vec::new();
+    // Network discovery can miss the Mac (its answer goes to another program on the shared
+    // mDNS port): after a few seconds without it, the Mac used last is tried at its last address.
+    let started = Instant::now();
+    let mut remembered = false;
     let mut sel_host: Option<String> = layouts.last_host.clone();
     let mut sel_session: Option<usize> =
         layouts.active.or_else(|| layouts.recent().first().copied());
@@ -1871,6 +1886,33 @@ fn show(
     let mut bat_checked = Instant::now();
     layouts.save(); // older files: written in the sessions format now
     let mut bring = false;
+    // Play spaces (space.rs): the one you're in, and the last one entered: a starred session
+    // opens when you enter its space, not again while you stay (you may have picked another).
+    let mut space_watch = space::Watch::new();
+    let mut last_space: Option<u64> = None;
+    // Entered a space with a starred session: open it as soon as it can be (the Mac found, the
+    // headset worn). Not after disconnecting by hand.
+    let mut open_starred = false;
+    let mut hands_off = false;
+    // A session from another space picked by hand: arrange it around you once it's there.
+    let mut place_around = false;
+    // Out of the play space: the screens and zones hide, Full immersion shows the room, and the
+    // menu (the restore icon beside it) shows only beside Steam when you open it.
+    let mut outing = space::Outing::default();
+    // Out of it, the menu shows only beside a Steam window you open (the icon beside it).
+    let mut steam_win = crate::steam_window::Watch::new();
+    // Steam opened (out of the space): the menu goes to it as soon as it isn't being held.
+    let mut to_steam = false;
+    let mut opened = false;
+    let mut screens_away = false;
+    let mut icon_shown = hidden;
+    // Where you left from: the space, and where the menu and the icon were.
+    let mut left: Option<(u64, Placement, [f32; 3])> = None;
+    let mut sessions_page = false;
+    let mut confirm_star: Option<usize> = None;
+    let mut space_note: Option<(String, Instant)> = None;
+    let mut confirm_delete: Option<usize> = None;
+    let mut typing: Option<Typing> = None;
     // Last time anything was happening; while idle (no screens, nothing pointed at or held)
     // the loop wakes far less often, to save battery.
     let mut lively = Instant::now();
@@ -1927,7 +1969,8 @@ fn show(
                         host = h;
                         conn = Conn::Connected(host.clone());
                         // the menu goes where it was left in this session
-                        if let Some(p) = layouts.active.and_then(|i| layouts.sessions[i].menu) {
+                        if !layouts.adrift()
+                            && let Some(p) = layouts.active.and_then(|i| layouts.sessions[i].menu) {
                             menu.place = p;
                             let _ = vr.set_transform(menu.overlay, &menu.place.transform());
                         }
@@ -1943,7 +1986,11 @@ fn show(
                         }
                     }
                     NetEvent::Hosts(list) => {
-                        hosts = list;
+                        // (discovery found nothing yet: the remembered Mac stays listed)
+                        if !(list.is_empty() && remembered) {
+                            remembered = false;
+                            hosts = list;
+                        }
                     }
                     NetEvent::HostSettings(h) => {
                         mac_settings = Some(h);
@@ -1995,6 +2042,15 @@ fn show(
                         for s in screens.drain(..) {
                             s.destroy(&vr, &gpu);
                         }
+                        // in its own play space a session's screens go exactly where they
+                        // were: a preset only arranges them when there's one it doesn't know
+                        let home = layouts.at_home();
+                        let known = list
+                            .iter()
+                            .all(|d| layouts.screens.contains_key(&Layouts::key(&host, &d.name)));
+                        if home && (known || pending_layout.is_some()) {
+                            preset_count = list.len();
+                        }
                         let widths: Vec<f32> = list.iter().map(|_| width_m).collect();
                         let defaults =
                             layout::default_placements(vr.hmd_pose().as_ref(), &widths, dist);
@@ -2012,7 +2068,13 @@ fn show(
                                     dirty_since.get_or_insert(Instant::now());
                                     p
                                 }
-                                (None, None) => def,
+                                (None, None) => {
+                                    if home && pending_layout.is_none() {
+                                        layouts.screens.insert(key.clone(), def);
+                                        dirty_since.get_or_insert(Instant::now());
+                                    }
+                                    def
+                                }
                             };
                             info!(
                                 "screen {:?}: {}x{} at {:?}",
@@ -2026,7 +2088,7 @@ fn show(
                                 s.pinned = true;
                                 s.upload_bar_if(&vr, true);
                             }
-                            if hidden {
+                            if hidden || screens_away {
                                 s.set_hidden(&vr, true);
                             }
                         }
@@ -2072,6 +2134,184 @@ fn show(
             let mut arrange = false;
             // the arrange button (screen bar or menu): everything around you, facing you
             let mut reset_all = false;
+            if place_around && !screens.is_empty() && pending_layout.is_none() {
+                place_around = false;
+                // (in its own space after all: it's where it belongs)
+                reset_all = layouts.adrift();
+            }
+            // Which play space you're in (not while something is held: it would jump).
+            let holding = group.is_some()
+                || icon_drag.is_some()
+                || menu.dragging()
+                || zones.iter().any(Zone::dragging)
+                || screens
+                    .iter()
+                    .any(|s| s.drag.is_some() || s.stick_hold || s.group_device.is_some());
+            let mut shift = None;
+            if !holding && let Some(change) = space_watch.poll(&vr) {
+                let here = space_watch.here.clone();
+                match &here {
+                    Some(h) => info!(
+                        "play space {}: {change:?}, boundary of {} corners{}",
+                        h.id,
+                        h.corners.len(),
+                        match layouts.starred_in(h.id) {
+                            Some(i) => format!(", session {:?}", layouts.sessions[i].name),
+                            None => String::new(),
+                        }
+                    ),
+                    None => info!("no play space recognised here"),
+                }
+                shift = layouts.set_here(here.clone());
+                if let Some(h) = &here
+                    && change == space::Change::Entered
+                    && last_space != Some(h.id)
+                {
+                    last_space = Some(h.id);
+                    // a space drawn again is a new one to SteamVR: its session moves to it
+                    if layouts.starred_in(h.id).is_none() {
+                        let replaced = space::replaced_by(&space::redraws(), h.id);
+                        if let Some(name) = layouts.follow_redraw(&replaced) {
+                            let note = format!(
+                                "This play space was drawn again: “{name}” opens in it now."
+                            );
+                            info!("play space {}: {note}", h.id);
+                            space_note = Some((note, Instant::now()));
+                            dirty_since.get_or_insert(Instant::now());
+                        }
+                    }
+                    if let Some(i) = layouts.starred_in(h.id) {
+                        sel_session = Some(i);
+                        open_starred = layouts.active != Some(i) || conn == Conn::Idle;
+                    }
+                }
+            }
+            // Over the boundary, or back inside (here, or in another space).
+            let outside = match (&space_watch.here, vr.hmd_pose()) {
+                (Some(h), Some(m)) => Some(h.outside_by([0, 1, 2].map(|i| m.m[i][3]))),
+                _ => None,
+            };
+            if !holding {
+                outing.update(outside);
+            }
+            if outing.out
+                && left.is_none()
+                && let Some(h) = &space_watch.here
+            {
+                info!("out of the play space: screens hidden; the menu shows beside Steam");
+                left = Some((h.id, menu.place, stash_pos));
+                layouts.set_out(true);
+            }
+            if !outing.out
+                && let Some((id, menu_was, icon_was)) = left.take()
+            {
+                info!("in a play space again");
+                if space_watch.here.as_ref().is_some_and(|h| h.id == id) {
+                    menu.place = menu_was;
+                    stash_pos = icon_was;
+                } else {
+                    // (another one: where they were is out of reach)
+                    menu.place = Menu::default_place(vr.hmd_pose().as_ref());
+                    stash_pos = icon_beside(&menu.place);
+                }
+                let _ = vr.set_transform(menu.overlay, &menu.place.transform());
+                place_stash(&vr, stash, stash_pos);
+                shift = layouts.set_out(false);
+            }
+            if let Some(shift) = shift {
+                // everything back where it is in the real room
+                for s in screens.iter_mut() {
+                    match layouts.screens.get(&s.key) {
+                        Some(p) => s.place = *p,
+                        None => {
+                            layouts.screens.insert(s.key.clone(), s.place);
+                        }
+                    }
+                    let _ = s.apply_placement(&vr);
+                }
+                if zones.len() == layouts.zones.len() && zones_for == Some(layouts.active) {
+                    for (z, p) in zones.iter_mut().zip(&layouts.zones) {
+                        z.set_place(&vr, *p);
+                    }
+                } else {
+                    zones_for = None;
+                }
+                if matches!(conn, Conn::Connected(_))
+                    && let Some(p) = layouts.menu
+                {
+                    menu.place = p;
+                    menu_placed = true;
+                    let _ = vr.set_transform(menu.overlay, &menu.place.transform());
+                }
+                stash_pos = shift.point(stash_pos);
+                layouts.stash = Some(stash_pos);
+                if hidden {
+                    place_stash(&vr, stash, stash_pos);
+                }
+                if !screens.is_empty() {
+                    preset_count = screens.len();
+                }
+                dirty_since.get_or_insert(Instant::now());
+            }
+            if outing.hides_screens() != screens_away {
+                screens_away = outing.hides_screens();
+                for s in screens.iter_mut() {
+                    s.set_hidden(&vr, hidden || screens_away);
+                }
+            }
+            // out of the space: the menu (and the icon) only beside an open Steam window
+            // Out of the space (also with the screens brought along): every time Steam opens,
+            // the menu goes to it, wherever that is.
+            let mut beside_steam = false;
+            if outing.out {
+                if steam_win.poll(&vr) && steam_win.open.is_some() {
+                    to_steam = true;
+                }
+                beside_steam = steam_win.open.is_some();
+                if !beside_steam {
+                    to_steam = false;
+                }
+                if to_steam
+                    && !menu.dragging()
+                    && group.is_none()
+                    && let Some((m, w, bar)) = steam_win.open
+                {
+                    to_steam = false;
+                    let mw = crate::menu::MENU_W_M;
+                    menu.place = if bar {
+                        // under the dashboard's bar, below everything Steam shows (as tall as
+                        // it is unfolded: it unfolds up and down from its middle)
+                        let h = menu.height_m().max(0.45);
+                        crate::steam_window::below(&m, steam_win.bar_h, mw, h, 0.05)
+                    } else {
+                        crate::steam_window::beside(&m, w, mw, 0.0)
+                    };
+                    let _ = vr.set_transform(menu.overlay, &menu.place.transform());
+                    lively = Instant::now();
+                }
+                if screens_away && icon_drag.is_none() {
+                    let p = icon_beside(&menu.place);
+                    if p != stash_pos {
+                        stash_pos = p;
+                        place_stash(&vr, stash, stash_pos);
+                    }
+                }
+            }
+            menu.set_hidden(&vr, screens_away && !beside_steam && !menu.dragging());
+            let icon_on = if screens_away {
+                beside_steam && conn != Conn::Idle
+            } else {
+                hidden
+            };
+            if icon_on != icon_shown {
+                icon_shown = icon_on;
+                if icon_on {
+                    place_stash(&vr, stash, stash_pos);
+                    let _ = vr.show(stash);
+                } else {
+                    vr.hide(stash);
+                }
+            }
             for i in 0..screens.len() {
                 screens[i].check_stuck(&ctl);
                 let action = screens[i].handle_input(&vr, &ctl);
@@ -2200,7 +2440,12 @@ fn show(
                 } else if ev.eventType == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
                     && let Some(d) = icon_drag.take()
                 {
-                    if d.moved || d.t0.elapsed() > Duration::from_millis(500) {
+                    if screens_away && !d.moved {
+                        // out of the play space: the screens come to you here
+                        bring = true;
+                    } else if screens_away {
+                        // (it goes back beside the menu)
+                    } else if d.moved || d.t0.elapsed() > Duration::from_millis(500) {
                         layouts.stash = Some(stash_pos);
                         dirty_since.get_or_insert(Instant::now());
                     } else {
@@ -2230,6 +2475,7 @@ fn show(
                 place_stash(&vr, stash, stash_pos);
             }
             for s in screens.iter_mut() {
+                let hidden = hidden || screens_away;
                 s.show_badge(&vr, arranging && !hidden);
                 s.update_bar(&vr, arranging, hidden, frame_dt);
                 s.update_size(&vr, hidden);
@@ -2302,7 +2548,7 @@ fn show(
             marks.push(("screens", Instant::now()));
             // Peek zones: the active session's, shown while peek is on and the screens aren't
             // tucked away (tucked away, they go too: no peeks, no holes, no frames).
-            let zones_on = layouts.peek && !hidden;
+            let zones_on = layouts.peek && !hidden && !screens_away;
             if zones_for != Some(layouts.active) {
                 for z in zones.drain(..) {
                     z.destroy(&vr);
@@ -2375,7 +2621,23 @@ fn show(
                     immersion_room_view = false;
                 }
             }
-            if let Some(im) = immersion.as_mut() {
+            if outing.shows_room() != opened {
+                opened = outing.shows_room();
+                if let Some(im) = immersion.as_mut() {
+                    info!(
+                        "full immersion: {}",
+                        if opened {
+                            "outside the play space, showing the room"
+                        } else {
+                            "back in the play space"
+                        }
+                    );
+                    if opened {
+                        im.open(&vr);
+                    }
+                }
+            }
+            if !opened && let Some(im) = immersion.as_mut() {
                 let places: Vec<_> = if zones_on {
                     zones.iter().map(|z| z.place).collect()
                 } else {
@@ -2456,7 +2718,7 @@ fn show(
                 _ => {}
             }
             // the panel comes and goes with Full immersion
-            let immersed_now = immersion.is_some();
+            let immersed_now = immersion.is_some() && !screens_away;
             if immersed_now && panel.is_none() {
                 match Menu::new_panel(&vr, &menu) {
                     Ok(p) => panel = Some(p),
@@ -2473,6 +2735,43 @@ fn show(
             }
             for ev in menu_events {
                 match ev {
+                    // (out of the play space it's only there for now)
+                    MenuEvent::MoveAllGrab(dev) => {
+                        if let Some(c) = vr.device_pose(dev) {
+                            let (_, yaw) = layout::viewer(vr.hmd_pose().as_ref());
+                            group = Some(GroupDrag {
+                                device: dev,
+                                c0: [c.m[0][3], c.m[1][3], c.m[2][3]],
+                                yaw0: controller_yaw(&c),
+                                start: screens.iter().map(|s| (s.key.clone(), s.place)).collect(),
+                                zones0: zones.iter().map(|z| z.place).collect(),
+                                menu0: menu.place,
+                                nudge: [0.0; 3],
+                                stick: false,
+                                facing: [yaw.sin(), yaw.cos()],
+                                t0: Instant::now(),
+                                moved: false,
+                            });
+                        }
+                    }
+                    MenuEvent::MoveAllRelease => {
+                        if let Some(g) = group.take()
+                            && g.moved
+                        {
+                            for s in &screens {
+                                layouts.screens.insert(s.key.clone(), s.place);
+                            }
+                            for (l, z) in layouts.zones.iter_mut().zip(&zones) {
+                                *l = z.place;
+                            }
+                            if left.is_none() {
+                                layouts.menu = Some(menu.place);
+                            }
+                            dirty_since.get_or_insert(Instant::now());
+                            info!("everything moved together (menu's Move all)");
+                        }
+                    }
+                    MenuEvent::Moved if left.is_some() => {}
                     MenuEvent::Moved => {
                         layouts.menu = Some(menu.place);
                         dirty_since.get_or_insert(Instant::now());
@@ -2485,6 +2784,7 @@ fn show(
                         immersion_page = true;
                     }
                     MenuEvent::Tap(Hit::Back) => {
+                        sessions_page = false;
                         settings_page = false;
                         presets_page = false;
                         peek_page = false;
@@ -2498,6 +2798,7 @@ fn show(
                     }
                     MenuEvent::Tap(Hit::Look(i)) => {
                         layouts.look = i;
+                        outing.immerse();
                         if !layouts.immersion && matches!(conn, Conn::Connected(_)) {
                             layouts.immersion = true;
                             immersion_failed = None;
@@ -2534,6 +2835,7 @@ fn show(
                         layouts.immersion = !layouts.immersion;
                         if layouts.immersion {
                             immersion_failed = None; // try again
+                            outing.immerse(); // also out of the play space
                         }
                         info!("full immersion {}", if layouts.immersion { "on" } else { "off" });
                         dirty_since.get_or_insert(Instant::now());
@@ -2656,21 +2958,51 @@ fn show(
                     MenuEvent::Tap(Hit::Host(h)) => {
                         let switch = conn != Conn::Idle && sel_host.as_deref() != Some(&h);
                         sel_host = Some(h);
+                        open_starred = false;
                         want_connect |= switch;
                     }
+                    MenuEvent::Tap(Hit::SessionsPage) => {
+                        sessions_page = true;
+                        menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
+                    }
                     MenuEvent::Tap(Hit::Session(i)) => {
+                        sessions_page = false;
+                        open_starred = false;
+                        outing.bring_screens();
                         sel_session = Some(i);
                         want_connect |= conn != Conn::Idle && layouts.active != Some(i);
                     }
                     MenuEvent::Tap(Hit::NewSession) => {
+                        sessions_page = false;
+                        open_starred = false;
+                        outing.bring_screens();
                         sel_session = None;
                         want_connect |= conn != Conn::Idle;
                     }
-                    MenuEvent::Tap(Hit::Delete(i)) => {
-                        if armed_delete.is_some_and(|(a, t)| a == i && t.elapsed() < REMOVE_CONFIRM)
-                        {
+                    // (it belongs to a play space: the warning first)
+                    MenuEvent::Tap(Hit::Delete(i))
+                        if layouts.sessions.get(i).is_some_and(|s| s.space.is_some()) =>
+                    {
+                        confirm_delete = Some(i);
+                    }
+                    MenuEvent::Tap(Hit::KeepSession) => confirm_delete = None,
+                    MenuEvent::Tap(Hit::Delete(i) | Hit::ConfirmDelete(i)) => {
+                        let sure = confirm_delete == Some(i)
+                            || armed_delete
+                                .is_some_and(|(a, t)| a == i && t.elapsed() < REMOVE_CONFIRM);
+                        // (not the one in use: the Mac's menu may have just opened it)
+                        let in_use = conn != Conn::Idle && layouts.active == Some(i);
+                        confirm_delete = None;
+                        if i >= layouts.sessions.len() || in_use {
+                            continue;
+                        }
+                        if sure {
                             info!("session {:?} deleted", layouts.sessions[i].name);
                             layouts.delete_session(i);
+                            confirm_star = None;
+                            if sel_session == Some(i) {
+                                open_starred = false;
+                            }
                             sel_session = match sel_session {
                                 Some(s) if s == i => None,
                                 Some(s) if s > i => Some(s - 1),
@@ -2682,7 +3014,89 @@ fn show(
                             armed_delete = Some((i, Instant::now()));
                         }
                     }
+                    MenuEvent::Tap(Hit::KeepStar) => confirm_star = None,
+                    // starring needs a play space you're inside
+                    MenuEvent::Tap(Hit::Star(i))
+                        if layouts.sessions.get(i).is_some_and(|s| s.space.is_none())
+                            && (layouts.here.is_none() || outing.out) => {}
+                    // the space has a session already: ask before moving its star
+                    MenuEvent::Tap(Hit::Star(i))
+                        if layouts.sessions.get(i).is_some_and(|s| s.space.is_none())
+                            && layouts
+                                .here
+                                .as_ref()
+                                .and_then(|h| layouts.starred_in(h.id))
+                                .is_some_and(|o| o != i) =>
+                    {
+                        confirm_star = Some(i);
+                    }
+                    MenuEvent::Tap(Hit::Star(i) | Hit::ConfirmStar(i))
+                        if i < layouts.sessions.len() =>
+                    {
+                        confirm_star = None;
+                        let name = layouts.sessions[i].name.clone();
+                        let linked = layouts.sessions[i].space.as_ref().map(|l| l.n);
+                        let note = if let Some(n) = linked {
+                            layouts.unstar(i);
+                            format!("“{name}” no longer opens in play space {n}.")
+                        } else if let Some(h) = layouts.here.clone() {
+                            if layouts.active == Some(i) {
+                                // as it is now, also screens never moved from their first place
+                                for s in &screens {
+                                    layouts.screens.insert(s.key.clone(), s.place);
+                                }
+                                if !screens.is_empty() {
+                                    layouts.menu = Some(left.map_or(menu.place, |l| l.1));
+                                }
+                            }
+                            let before = layouts
+                                .starred_in(h.id)
+                                .map(|b| layouts.sessions[b].name.clone());
+                            layouts.star(i);
+                            match before {
+                                Some(b) => format!("“{name}” opens here now, instead of “{b}”."),
+                                None => format!("“{name}” opens whenever you enter this space."),
+                            }
+                        } else {
+                            "SteamVR doesn't recognise a play space here. Look around for a \
+                             moment, or set one up in SteamVR, then tap the star again."
+                                .into()
+                        };
+                        info!("star: {note}");
+                        space_note = Some((note, Instant::now()));
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::Star(_) | Hit::ConfirmStar(_)) => {}
+                    MenuEvent::Tap(Hit::Rename(i)) => {
+                        typing = layouts.sessions.get(i).map(|s| Typing::new(i, &s.name));
+                    }
+                    MenuEvent::Tap(Hit::CancelRename) => typing = None,
+                    MenuEvent::Tap(Hit::SaveName) => {
+                        if let Some((t, name)) = typing.as_ref().and_then(|t| Some((t, t.name()?)))
+                        {
+                            if let Some(s) = layouts.sessions.get_mut(t.session) {
+                                info!("session {:?} renamed {name:?}", s.name);
+                                s.name = name;
+                                dirty_since.get_or_insert(Instant::now());
+                            }
+                            typing = None;
+                        }
+                    }
+                    MenuEvent::Tap(
+                        h @ (Hit::Key(_) | Hit::Shift | Hit::Backspace | Hit::ClearName),
+                    ) => {
+                        if let Some(t) = typing.as_mut() {
+                            match h {
+                                Hit::Key(c) => t.key(c),
+                                Hit::Shift => t.shift = !t.shift,
+                                Hit::Backspace => t.delete(),
+                                _ => t.clear(),
+                            }
+                        }
+                    }
                     MenuEvent::Tap(Hit::Recenter) => bring = true,
+                    // (held, not tapped: see MoveAllGrab)
+                    MenuEvent::Tap(Hit::MoveAll) => {}
                     MenuEvent::Tap(Hit::Arrange) => reset_all = true,
                     MenuEvent::Tap(Hit::Close) => {
                         info!("closed from the menu");
@@ -2690,7 +3104,10 @@ fn show(
                     }
                     MenuEvent::Tap(Hit::Main) => {
                         away.forget(); // by hand: it doesn't reconnect by itself
+                        open_starred = false;
+                        hands_off = conn != Conn::Idle;
                         if conn == Conn::Idle {
+                            outing.bring_screens();
                             want_connect = true;
                         } else {
                             want_disconnect = Some("menu");
@@ -2723,6 +3140,28 @@ fn show(
                     None => {}
                 }
             }
+            // Entered a starred session's play space: open it (on the Mac used last), once the
+            // headset is worn and the Mac is found.
+            if open_starred && hands_off && conn == Conn::Idle {
+                open_starred = false; // only picked: you disconnected yourself
+            }
+            if open_starred
+                && want_disconnect.is_none()
+                && crate::away::worn(vr.hmd_activity()) != Some(false)
+                && match &sel_host {
+                    Some(h) => hosts.iter().any(|(n, _)| n == h),
+                    None => !hosts.is_empty(),
+                }
+            {
+                open_starred = false;
+                want_connect = true;
+                // (tucked away in the other space: the icon is out of reach there)
+                if hidden && layouts.active != sel_session {
+                    hidden = false;
+                    layouts.hidden = false;
+                    vr.hide(stash);
+                }
+            }
             if let Some(why) = want_disconnect.take()
                 && conn != Conn::Idle
             {
@@ -2741,6 +3180,15 @@ fn show(
                 }
                 layouts.save();
             }
+            if hosts.is_empty()
+                && !remembered
+                && started.elapsed() > Duration::from_secs(4)
+                && let (Some(n), Some(a)) = (layouts.last_host.clone(), layouts.last_addr)
+            {
+                info!("network discovery hasn't found a Mac yet: trying {n} at {a}, where it was last");
+                remembered = true;
+                hosts = vec![(n, a)];
+            }
             if want_connect {
                 let pick = hosts
                     .iter()
@@ -2757,6 +3205,28 @@ fn show(
                     };
                     sel_session = Some(i);
                     sel_host = Some(name.clone());
+                    layouts.last_addr = Some(addr);
+                    hands_off = false;
+                    // it belongs to another play space than the one you're in
+                    place_around = layouts.adrift() && layouts.here.is_some();
+                    // the menu goes where it was placed for this session (in front of you when
+                    // the session is arranged around you; out of the play space, that's where
+                    // it goes once you're back)
+                    let to = if place_around {
+                        Some(Menu::default_place(vr.hmd_pose().as_ref()))
+                    } else {
+                        layouts.sessions[i].menu
+                    };
+                    if let Some(p) = to {
+                        match left.as_mut() {
+                            Some(l) => l.1 = p,
+                            None => {
+                                menu.place = p;
+                                menu_placed = true;
+                                let _ = vr.set_transform(menu.overlay, &menu.place.transform());
+                            }
+                        }
+                    }
                     let sess = &layouts.sessions[i];
                     pending_layout = sess
                         .slots
@@ -2852,9 +3322,42 @@ fn show(
                     .into_iter()
                     .map(|i| {
                         let s = &layouts.sessions[i];
-                        (i, s.name.clone(), when(now_s, s.last_used))
+                        SessionRow {
+                            i,
+                            name: s.name.clone(),
+                            detail: when(now_s, s.last_used),
+                            star: match (&s.space, &layouts.here) {
+                                (None, _) => Star::None,
+                                (Some(l), Some(h)) if l.space.id == h.id => Star::Here(l.n),
+                                (Some(l), _) => Star::Elsewhere(l.n),
+                            },
+                        }
                     })
                     .collect(),
+                sessions_page,
+                in_space: layouts.here.is_some() && !outing.out,
+                starred_here: layouts.here.as_ref().and_then(|h| layouts.starred_in(h.id)),
+                star_tip: match menu.hovered() {
+                    Some(Hit::Star(i)) if vr.is_hover_target(menu.overlay) => Some(*i),
+                    _ => None,
+                },
+                confirm_star,
+                space: match &layouts.here {
+                    Some(h) => match layouts
+                        .starred_in(h.id)
+                        .and_then(|i| layouts.sessions[i].space.as_ref())
+                    {
+                        Some(l) => format!("In play space {}", l.n),
+                        None => "In a new play space".into(),
+                    },
+                    None => "No play space".into(),
+                },
+                space_note: space_note
+                    .as_ref()
+                    .filter(|(_, t)| t.elapsed() < NOTE_FOR)
+                    .map(|(n, _)| n.clone()),
+                confirm_delete,
+                typing: typing.clone(),
                 session: sel_session,
                 active: layouts.active,
                 conn: conn.clone(),
@@ -2934,12 +3437,13 @@ fn show(
                 }
                 menu.place = Menu::default_place(hmd.as_ref());
                 let _ = vr.set_transform(menu.overlay, &menu.place.transform());
-                layouts.menu = Some(menu.place);
+                layouts.menu = Some(left.map_or(menu.place, |l| l.1));
                 dirty_since.get_or_insert(Instant::now());
                 info!("everything arranged around you ({p:?})");
             }
             if bring {
                 bring = false;
+                outing.bring_screens(); // also out of the play space
                 // lost screens: all of them back in a row in front of you
                 if hidden {
                     hidden = false;
@@ -3071,7 +3575,7 @@ fn show(
     }
     // a peek (or Full immersion) that turned Room View on turns it off again
     room_view.stop();
-    layouts.menu = Some(menu.place);
+    layouts.menu = Some(left.map_or(menu.place, |l| l.1));
     menu.destroy(&vr);
     if let Some(p) = panel.take() {
         p.destroy(&vr);

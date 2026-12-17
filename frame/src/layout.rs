@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::openvr::sys::HmdMatrix34_t;
+use crate::space::{self, Shift, Space};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
@@ -499,6 +500,19 @@ pub struct Session {
     pub immersion: bool,
     #[serde(default)]
     pub look: usize,
+    /// Starred: the play space this session belongs to. It opens when you enter that space,
+    /// with everything where it was in the real room.
+    #[serde(default)]
+    pub space: Option<SpaceLink>,
+}
+
+/// A starred session's play space.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SpaceLink {
+    /// Its number in the menu ("Play space 1": SteamVR has no names for them).
+    pub n: u32,
+    /// The space, its corners in the same raw coordinates as the session's placements.
+    pub space: Space,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -508,6 +522,9 @@ pub struct Layouts {
     /// Last Mac connected to (for automatic reconnection).
     #[serde(default)]
     pub last_host: Option<String>,
+    /// Its address then: tried when network discovery doesn't find it (see client.rs).
+    #[serde(default)]
+    pub last_addr: Option<std::net::SocketAddr>,
     /// Which tracking space the placements are in: "room" (raw, unaffected by recentring).
     /// Older files are in SteamVR's standing space and are converted once.
     #[serde(default)]
@@ -567,6 +584,12 @@ pub struct Layouts {
     /// Full immersion's look: an index into `immersion::LOOKS`.
     #[serde(default)]
     pub look: usize,
+    /// The play space you're in (None: none, or SteamVR hasn't recognised it yet).
+    #[serde(skip)]
+    pub here: Option<Space>,
+    /// Out of the space, over its boundary (SteamVR may still be tracking in it).
+    #[serde(skip)]
+    pub out: bool,
 }
 
 fn yes() -> bool {
@@ -596,6 +619,7 @@ impl Default for Layouts {
         Layouts {
             screens: HashMap::new(),
             last_host: None,
+            last_addr: None,
             space: "room".into(),
             bars_pinned: false,
             hidden: false,
@@ -614,6 +638,8 @@ impl Default for Layouts {
             zone_peek: false,
             immersion: false,
             look: 0,
+            here: None,
+            out: false,
         }
     }
 }
@@ -661,16 +687,154 @@ impl Layouts {
         if self.active.is_some_and(|i| i >= self.sessions.len()) {
             self.active = None;
         }
+        // (what was saved while away from its play space isn't the session's)
+        if let Some(i) = self.active
+            && self.sessions[i].space.is_some()
+        {
+            self.load_places(i);
+        }
+    }
+
+    /// The active session belongs to a play space you're not (known to be) in. Where things
+    /// are then is only for now: its own arrangement stays as it is in that space.
+    pub fn adrift(&self) -> bool {
+        self.active
+            .and_then(|i| self.sessions[i].space.as_ref())
+            .is_some_and(|l| {
+                self.out || self.here.as_ref().is_none_or(|h| h.id != l.space.id)
+            })
+    }
+
+    /// The active session belongs to the play space you're in.
+    pub fn at_home(&self) -> bool {
+        self.active.is_some_and(|i| self.sessions[i].space.is_some()) && !self.adrift()
+    }
+
+    /// The session starred in play space `id`.
+    pub fn starred_in(&self, id: u64) -> Option<usize> {
+        self.sessions
+            .iter()
+            .position(|s| s.space.as_ref().is_some_and(|l| l.space.id == id))
+    }
+
+    /// SteamVR recognised a play space, moved it (raw coordinates shift as its tracking is
+    /// corrected), or lost it. If the active session belongs to it, everything in the session
+    /// goes back to where it is in the real room; how that moved it, if it did.
+    pub fn set_here(&mut self, here: Option<Space>) -> Option<Shift> {
+        self.store_active();
+        self.here = here;
+        self.settle()
+    }
+
+    /// Stepped out of the space, or back in (see `adrift`): then the active session goes back
+    /// to its own arrangement, if it belongs there.
+    pub fn set_out(&mut self, out: bool) -> Option<Shift> {
+        self.store_active();
+        self.out = out;
+        self.settle()
+    }
+
+    fn settle(&mut self) -> Option<Shift> {
+        let i = self.active?;
+        if !self.at_home() {
+            return None;
+        }
+        // (drawn again: what you see now is all there is to go by)
+        let shift = self.align(i)?;
+        self.load_places(i);
+        Some(shift)
+    }
+
+    /// Move session `i`'s placements along with its play space, if that's where you are.
+    fn align(&mut self, i: usize) -> Option<Shift> {
+        let here = self.here.as_ref()?;
+        let s = &mut self.sessions[i];
+        let link = s.space.as_mut().filter(|l| l.space.id == here.id)?;
+        let shift = space::fit(&link.space.corners, &here.corners);
+        link.space = here.clone();
+        let Some(shift) = shift else {
+            tracing::warn!(
+                "the boundary of play space {} was drawn again: \"{}\" can't be lined up with it; \
+                 left where it was",
+                link.n,
+                s.name
+            );
+            return None;
+        };
+        for p in s.screens.values_mut().chain(&mut s.zones).chain(&mut s.menu) {
+            shift.place(p);
+        }
+        Some(shift)
+    }
+
+    /// Star session `i`: it belongs to the play space you're in now (instead of the one that
+    /// did). False: you aren't in one.
+    pub fn star(&mut self, i: usize) -> bool {
+        self.store_active();
+        let Some(here) = self.here.clone() else {
+            return false;
+        };
+        let before = self.starred_in(here.id);
+        let n = match before.and_then(|b| self.sessions[b].space.take()) {
+            Some(l) => l.n,
+            None => {
+                let used: Vec<u32> = self
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| *k != i)
+                    .filter_map(|(_, s)| Some(s.space.as_ref()?.n))
+                    .collect();
+                (1..).find(|n| !used.contains(n)).unwrap()
+            }
+        };
+        self.sessions[i].space = Some(SpaceLink { n, space: here });
+        true
+    }
+
+    /// SteamVR replaced a starred session's play space with `here` (its boundary was drawn
+    /// again: see `space::redraws`): the session belongs to `here` now, under the same number.
+    /// Its placements stay as they are. The session's name, if one moved.
+    pub fn follow_redraw(&mut self, replaced: &[u64]) -> Option<String> {
+        let here = self.here.clone()?;
+        if self.starred_in(here.id).is_some() {
+            return None;
+        }
+        let i = replaced.iter().find_map(|old| self.starred_in(*old))?;
+        self.store_active();
+        if let Some(l) = self.sessions[i].space.as_mut() {
+            l.space = here;
+        }
+        Some(self.sessions[i].name.clone())
+    }
+
+    /// Session `i` belongs to no play space any more. (The active one keeps things where
+    /// they are now.)
+    pub fn unstar(&mut self, i: usize) {
+        self.store_active();
+        self.sessions[i].space = None;
+    }
+
+    /// The working placements, from session `i`.
+    fn load_places(&mut self, i: usize) {
+        let s = &self.sessions[i];
+        self.screens = s.screens.clone();
+        self.zones = s.zones.clone();
+        self.preset = s.preset;
+        self.last_preset = s.last_preset;
+        self.menu = s.menu.or(self.menu);
     }
 
     /// Copy the working screens back into the active session.
     fn store_active(&mut self) {
         if let Some(i) = self.active {
-            self.sessions[i].screens = self.screens.clone();
-            self.sessions[i].preset = self.preset;
-            self.sessions[i].last_preset = self.last_preset;
-            self.sessions[i].menu = self.menu;
-            self.sessions[i].zones = self.zones.clone();
+            if !self.adrift() {
+                self.sessions[i].screens = self.screens.clone();
+                self.sessions[i].preset = self.preset;
+                self.sessions[i].last_preset = self.last_preset;
+                self.sessions[i].menu = self.menu;
+                self.sessions[i].zones = self.zones.clone();
+            }
             self.sessions[i].immersion = self.immersion;
             self.sessions[i].look = self.look;
         }
@@ -680,15 +844,10 @@ impl Layouts {
     pub fn activate(&mut self, i: usize) {
         self.store_active();
         self.active = Some(i);
-        self.screens = self.sessions[i].screens.clone();
-        self.preset = self.sessions[i].preset;
-        self.last_preset = self.sessions[i].last_preset;
-        self.zones = self.sessions[i].zones.clone();
+        self.align(i);
+        self.load_places(i);
         self.immersion = self.sessions[i].immersion;
         self.look = self.sessions[i].look;
-        if self.sessions[i].menu.is_some() {
-            self.menu = self.sessions[i].menu;
-        }
         self.sessions[i].last_used = now_secs();
     }
 
@@ -805,6 +964,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_starred_session_goes_back_to_its_space() {
+        use crate::space::tests::space;
+        let mut l = Layouts::default();
+        let office = l.new_session();
+        l.screens
+            .insert("Mac/A".into(), Placement::new([0.5, 1.2, -0.8], 1.0));
+        l.zones.push(Placement::new([0.4, 0.8, -0.3], 0.3));
+        assert!(!l.star(office), "not in a play space");
+        l.set_here(Some(space(7, 0.0, [0.0; 3])));
+        assert!(l.star(office));
+        assert_eq!(l.sessions[office].space.as_ref().unwrap().n, 1);
+        assert!(l.at_home());
+        // the headset slept: raw space starts afresh. What's moved meanwhile isn't kept.
+        assert_eq!(l.set_here(None), None);
+        assert!(l.adrift());
+        l.screens
+            .insert("Mac/A".into(), Placement::new([9.0, 9.0, 9.0], 2.0));
+        l.immersion = true;
+        // recognised again, turned a quarter and moved
+        let q = std::f32::consts::FRAC_PI_2;
+        assert!(l.set_here(Some(space(7, q, [3.0, -1.0, 0.0]))).is_some());
+        let p = l.screens["Mac/A"];
+        // (x, z) = (0.5, -0.8) turned by 90° is (-0.8, -0.5)
+        for (a, b) in p.pos.iter().zip([2.2, 0.2, -0.5]) {
+            assert!((a - b).abs() < 1e-3, "{:?}", p.pos);
+        }
+        assert!((p.yaw - q).abs() < 1e-3 && p.width_m == 1.0);
+        assert!((l.zones[0].pos[1] + 0.2).abs() < 1e-3, "zones too");
+        assert!(l.immersion, "what isn't a place is kept");
+        // its boundary drawn again while away: where things are now is kept
+        l.set_here(None);
+        l.screens.get_mut("Mac/A").unwrap().pos = [1.0, 1.0, 1.0];
+        let mut drawn = space(7, 0.0, [0.0; 3]);
+        drawn.corners.pop();
+        assert_eq!(l.set_here(Some(drawn)), None);
+        l.store_active();
+        assert_eq!(l.sessions[office].screens["Mac/A"].pos, [1.0; 3]);
+        l.set_here(Some(space(7, 0.0, [0.0; 3])));
+        l.screens.get_mut("Mac/A").unwrap().pos = [0.5, 1.2, -0.8];
+        // brought along out of the space: not kept, also if raw space moves meanwhile
+        l.store_active();
+        assert_eq!(l.set_out(true), None);
+        l.screens.get_mut("Mac/A").unwrap().pos = [4.0, 1.0, 4.0];
+        assert_eq!(l.set_here(Some(space(7, 0.0, [1.0, 0.0, 0.0]))), None);
+        assert!(l.set_out(false).is_some());
+        assert!((l.screens["Mac/A"].pos[0] - 1.5).abs() < 1e-3);
+        l.set_here(Some(space(7, 0.0, [0.0; 3])));
+        // the space drawn again: the session goes with it
+        l.store_active();
+        let redrawn = space(11, 0.0, [5.0, 0.0, 0.0]);
+        l.set_here(Some(redrawn.clone()));
+        assert_eq!(l.follow_redraw(&[99]), None, "not the one it replaced");
+        assert_eq!(l.follow_redraw(&[7]).as_deref(), Some(l.sessions[office].name.as_str()));
+        assert_eq!(l.starred_in(11), Some(office));
+        assert_eq!(l.sessions[office].space.as_ref().unwrap().n, 1);
+        assert_eq!(l.follow_redraw(&[7]), None, "only once");
+        l.set_here(Some(space(7, 0.0, [0.0; 3])));
+        l.sessions[office].space.as_mut().unwrap().space = space(7, 0.0, [0.0; 3]);
+        // another space, with its own session
+        l.set_here(Some(space(8, 0.0, [0.0; 3])));
+        let couch = l.new_session();
+        assert!(l.star(couch));
+        assert_eq!(l.sessions[couch].space.as_ref().unwrap().n, 2);
+        assert_eq!((l.starred_in(7), l.starred_in(8)), (Some(office), Some(couch)));
+        // back to the first: lined up as it's picked
+        l.set_here(Some(space(7, 0.0, [0.0; 3])));
+        l.activate(office);
+        assert!((l.screens["Mac/A"].pos[0] - 0.5).abs() < 1e-3);
+        // one star per space: it moves, and keeps the space's number
+        l.unstar(couch);
+        assert!(l.star(couch));
+        assert_eq!(l.sessions[office].space, None);
+        assert_eq!(l.sessions[couch].space.as_ref().unwrap().n, 1);
+    }
+
+    #[test]
+    fn a_saved_star_loads() {
+        use crate::space::tests::space;
+        let mut l = Layouts::default();
+        l.new_session();
+        l.screens
+            .insert("Mac/A".into(), Placement::new([0.5, 1.2, -0.8], 1.0));
+        l.set_here(Some(space(u64::MAX - 1, 0.0, [0.0; 3])));
+        l.star(0);
+        l.store_active();
+        l.screens.clear(); // (as if saved while away)
+        let json = serde_json::to_vec(&l).unwrap();
+        let mut back: Layouts = serde_json::from_slice(&json).unwrap();
+        back.migrate();
+        assert_eq!(back.sessions[0].space, l.sessions[0].space);
+        assert!(back.here.is_none() && back.adrift());
+        assert_eq!(back.screens.len(), 1, "the session's own arrangement");
     }
 
     #[test]

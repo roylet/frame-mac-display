@@ -25,6 +25,7 @@ const HEADER_H: f32 = 74.0;
 const SKY: [f32; 3] = [159.0, 216.0, 255.0];
 const MINT: [f32; 3] = [158.0, 230.0, 196.0];
 const PINK: [f32; 3] = [255.0, 179.0, 209.0];
+const GOLD: [f32; 3] = [255.0, 214.0, 120.0];
 const CORAL: [f32; 3] = [255.0, 128.0, 128.0];
 use art::CARD;
 const GREY: [f32; 3] = [110.0, 110.0, 120.0];
@@ -111,13 +112,97 @@ pub enum Conn {
     Retrying(String, String),
 }
 
+/// Which play space a session belongs to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Star {
+    None,
+    /// The space you're in (its number).
+    Here(u32),
+    /// Another one.
+    Elsewhere(u32),
+}
+
+/// A session as the menu lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionRow {
+    /// Its index in the saved sessions.
+    pub i: usize,
+    pub name: String,
+    /// When it was last used.
+    pub detail: String,
+    pub star: Star,
+}
+
+/// The longest name the keyboard takes.
+const NAME_MAX: usize = 24;
+
+/// A session's new name, being typed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typing {
+    pub session: usize,
+    pub text: String,
+    pub shift: bool,
+}
+
+impl Typing {
+    pub fn new(session: usize, name: &str) -> Self {
+        Typing {
+            session,
+            text: name.into(),
+            shift: name.is_empty(),
+        }
+    }
+
+    /// A key tapped. A capital starts each word by itself.
+    pub fn key(&mut self, c: char) {
+        if self.text.chars().count() < NAME_MAX && !(c == ' ' && self.text.is_empty()) {
+            self.text.push(if self.shift { c.to_ascii_uppercase() } else { c });
+        }
+        self.shift = self.text.is_empty() || self.text.ends_with(' ');
+    }
+
+    pub fn delete(&mut self) {
+        self.text.pop();
+        self.shift = self.text.is_empty() || self.text.ends_with(' ');
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.shift = true;
+    }
+
+    /// The name, if it is one.
+    pub fn name(&self) -> Option<String> {
+        let n = self.text.trim();
+        (!n.is_empty()).then(|| n.to_string())
+    }
+}
+
 /// What the menu shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub hosts: Vec<String>,
     pub host: Option<String>,
-    /// (index into the saved sessions, name, detail), most recent first.
-    pub sessions: Vec<(usize, String, String)>,
+    /// Every session, most recent first.
+    pub sessions: Vec<SessionRow>,
+    /// The sessions page (every session) instead of the main one.
+    pub sessions_page: bool,
+    /// Standing inside a play space SteamVR knows (only then can a session be starred).
+    pub in_space: bool,
+    /// The session already starred in the space you're in, if any.
+    pub starred_here: Option<usize>,
+    /// The laser is on this session's star: its tip shows.
+    pub star_tip: Option<usize>,
+    /// The page that asks before a star moves from one session to another (this one).
+    pub confirm_star: Option<usize>,
+    /// The play space you're in, in words.
+    pub space: String,
+    /// What starring a session just did, or why it couldn't.
+    pub space_note: Option<String>,
+    /// The page that asks before deleting a session that belongs to a play space.
+    pub confirm_delete: Option<usize>,
+    /// The rename page.
+    pub typing: Option<Typing>,
     /// The highlighted session (None: "New session").
     pub session: Option<usize>,
     /// The session in use while connected (it can't be deleted then).
@@ -183,8 +268,29 @@ pub enum Hit {
     Session(usize),
     NewSession,
     Delete(usize),
+    /// Link a session to the play space you're in, or unlink it.
+    Star(usize),
+    /// The sessions page.
+    SessionsPage,
+    /// The star page's answers: move the star to this session, or leave it.
+    ConfirmStar(usize),
+    KeepStar,
+    /// The delete page's answers.
+    ConfirmDelete(usize),
+    KeepSession,
+    /// The rename page: open it for a session; its keys.
+    Rename(usize),
+    Key(char),
+    Shift,
+    Backspace,
+    ClearName,
+    SaveName,
+    CancelRename,
     /// Bring every screen back around you (when they're lost or far away).
     Recenter,
+    /// Held: everything (screens, peek zones, this menu) moves with the controller, as with a
+    /// screen's move-all button.
+    MoveAll,
     /// Arrange everything around you: the screens by the preset (the main one straight ahead),
     /// the peek zones and this menu, all facing you. Same as the screen bar's reset button.
     Arrange,
@@ -238,6 +344,8 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     let mut labels: Vec<(f32, f32, String, f32, [f32; 3])> = Vec::new(); // x, baseline, text, px, colour
     let mut y = PAD;
     let mut segs: Vec<art::Seg> = Vec::new();
+    // tooltips: drawn over everything else (rect, lines)
+    let mut tips: Vec<(Rect, Vec<String>)> = Vec::new();
 
     // header: title (or, folded, where you are), and a fold mark
     let status = match &v.conn {
@@ -246,8 +354,8 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         Conn::Connected(h) => {
             let s = v
                 .active
-                .and_then(|a| v.sessions.iter().find(|s| s.0 == a))
-                .map(|s| s.1.clone());
+                .and_then(|a| v.sessions.iter().find(|s| s.i == a))
+                .map(|s| s.name.clone());
             match s {
                 Some(s) => format!("{h} · {s}"),
                 None => h.clone(),
@@ -324,7 +432,24 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     // folded, nothing follows the header: no gap under it
     y += HEADER_H + if v.collapsed { 0.0 } else { 22.0 };
 
-    if !v.collapsed && v.immersion_page {
+    let named = |i: usize| v.sessions.iter().find(|s| s.i == i);
+    if !v.collapsed && let Some(t) = &v.typing {
+        rename_page(text, t, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed && let Some(s) = v.confirm_delete.and_then(named) {
+        delete_page(text, s, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed
+        && let Some(s) = v.confirm_star.and_then(named)
+        && let Some(o) = v.starred_here.and_then(named)
+    {
+        star_page(text, s, o, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed && v.sessions_page {
+        let tip = sessions_page(
+            text, v, inner, &mut y, &mut chips, &mut hits, &mut labels, &mut segs,
+        );
+        if let Some(t) = tip {
+            tips.push(t);
+        }
+    } else if !v.collapsed && v.immersion_page {
         immersion_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
     } else if !v.collapsed && v.peek_page {
         peek_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
@@ -384,67 +509,31 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
             y += ROW_H + ROW_GAP;
         }
         y += 12.0;
-        // sessions
+        // sessions: the one picked, and the way to all of them
         section(&mut labels, &mut y, "SESSION");
-        for (i, name, detail) in &v.sessions {
-            let on = v.session == Some(*i);
-            let deletable = v.active != Some(*i) || v.conn == Conn::Idle;
-            let x1 = if deletable {
-                inner.1 - ROW_H - 10.0
-            } else {
-                inner.1
-            };
-            row(
-                &mut chips,
-                &mut hits,
-                &mut y,
-                x1,
-                if on { MINT } else { WHITE },
-                Hit::Session(*i),
-            );
-            labels.push((
-                inner.0 + 20.0,
-                y + 39.0,
-                text.fit(name, 26.0, x1 - inner.0 - 170.0),
-                26.0,
-                INK,
-            ));
-            let dw = text.width(detail, 20.0);
-            labels.push((x1 - 18.0 - dw, y + 37.0, detail.clone(), 20.0, GREY));
-            if deletable {
-                let armed = v.armed_delete == Some(*i);
-                chips.push((
-                    inner.1 - ROW_H,
-                    y,
-                    inner.1,
-                    y + ROW_H,
-                    14.0,
-                    if armed { CORAL } else { PINK },
-                ));
-                hits.push(((inner.1 - ROW_H, y, inner.1, y + ROW_H), Hit::Delete(*i)));
-                let mark = if armed { "?" } else { "×" };
-                let mw = text.width(mark, 30.0);
-                labels.push((
-                    inner.1 - ROW_H / 2.0 - mw / 2.0,
-                    y + 40.0,
-                    mark.into(),
-                    30.0,
-                    INK,
-                ));
-            }
-            y += ROW_H + ROW_GAP;
+        row(&mut chips, &mut hits, &mut y, inner.1, WHITE, Hit::SessionsPage);
+        let picked = v.session.and_then(named);
+        let name = picked.map_or("New session".to_string(), |s| s.name.clone());
+        let mark = matches!(picked.map(|s| s.star), Some(Star::Here(_)));
+        let x = inner.0 + 20.0;
+        if mark {
+            star_glyph(&mut segs, x + 14.0, y + ROW_H / 2.0 + 1.0, true);
         }
-        let on = v.session.is_none();
-        row(
-            &mut chips,
-            &mut hits,
-            &mut y,
-            inner.1,
-            if on { MINT } else { WHITE },
-            Hit::NewSession,
-        );
-        labels.push((inner.0 + 20.0, y + 39.0, "+  New session".into(), 26.0, INK));
-        y += ROW_H + ROW_GAP + 14.0;
+        let x = if mark { x + 40.0 } else { x };
+        let dw = text.width(&v.space, 20.0);
+        let name = text.fit(&name, 26.0, inner.1 - 56.0 - dw - 20.0 - x);
+        labels.push((x, y + 39.0, name, 26.0, INK));
+        labels.push((inner.1 - 56.0 - dw, y + 37.0, v.space.clone(), 20.0, GREY));
+        labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
+        y += ROW_H + ROW_GAP;
+        if let Some(note) = &v.space_note {
+            for line in wrap(text, note, 20.0, inner.1 - inner.0 - 12.0) {
+                labels.push((inner.0 + 6.0, y + 20.0, line, 20.0, INK));
+                y += 28.0;
+            }
+            y += 6.0;
+        }
+        y += 14.0;
         // presets
         chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
         hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::Presets));
@@ -527,11 +616,14 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         }
         let bh = 74.0;
         if matches!(v.conn, Conn::Connected(_)) {
-            // two quick buttons: bring the screens back as they are, or arrange everything
-            let mid = inner.0 + (inner.1 - inner.0) * 0.6;
+            // quick buttons: bring the screens back as they are, arrange everything, or hold
+            // and drag to move it all
+            let a = inner.0 + (inner.1 - inner.0) * 0.44;
+            let b = inner.0 + (inner.1 - inner.0) * 0.72;
             for (x0, x1, s, hit) in [
-                (inner.0, mid - 6.0, "Bring screens to me", Hit::Recenter),
-                (mid + 6.0, inner.1, "Arrange", Hit::Arrange),
+                (inner.0, a - 6.0, "Bring to me", Hit::Recenter),
+                (a + 6.0, b - 6.0, "Arrange", Hit::Arrange),
+                (b + 6.0, inner.1, "Move all", Hit::MoveAll),
             ] {
                 chips.push((x0, y, x1, y + bh, 20.0, SKY));
                 hits.push(((x0, y, x1, y + bh), hit));
@@ -567,8 +659,187 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         ));
         y += bh + 6.0;
     }
+    // tooltips cover what's under them
+    for ((x0, y0, x1, y1), lines) in tips {
+        let inside =
+            |x: f32, yy: f32| x >= x0 - 4.0 && x <= x1 + 4.0 && yy >= y0 - 4.0 && yy <= y1 + 30.0;
+        labels.retain(|(x, base, ..)| !inside(*x + 4.0, *base));
+        segs.retain(|(ax, ay, bx, by, _)| !inside(*ax, *ay) && !inside(*bx, *by));
+        chips.push((x0, y0, x1, y1, 14.0, GOLD));
+        let top = y0 + ((y1 - y0) - lines.len() as f32 * 28.0) / 2.0;
+        for (k, line) in lines.into_iter().enumerate() {
+            labels.push((x0 + 18.0, top + 22.0 + k as f32 * 28.0, line, 21.0, INK));
+        }
+    }
     let (img, h_px) = paint_card(text, chips, &segs, labels, y);
     (img, h_px, hits)
+}
+
+/// Every session: the ones of the play space you're in first, then the ones of none, then the
+/// other spaces'. Star, name, rename, delete. A tooltip for the star the laser is on.
+#[allow(clippy::too_many_arguments)]
+fn sessions_page(
+    text: &Text,
+    v: &View,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+    segs: &mut Vec<art::Seg>,
+) -> Option<(Rect, Vec<String>)> {
+    labels.push((inner.0 + 6.0, *y + 22.0, "SESSIONS".into(), 20.0, GREY));
+    let sw = text.width(&v.space, 20.0);
+    labels.push((inner.1 - 6.0 - sw, *y + 22.0, v.space.clone(), 20.0, GREY));
+    *y += 36.0;
+    let mut list: Vec<&SessionRow> = v.sessions.iter().collect();
+    // (stable: most recent first within each)
+    list.sort_by_key(|s| match s.star {
+        Star::Here(_) => (0, 0),
+        Star::None => (1, 0),
+        Star::Elsewhere(n) => (2, n),
+    });
+    let b = ROW_H; // the buttons are square
+    let gap = 8.0;
+    let mut tip = None;
+    for s in list {
+        let (i, on) = (s.i, v.session == Some(s.i));
+        let deletable = v.active != Some(i) || v.conn == Conn::Idle;
+        // [ star ][ name … when ][ rename ][ × ]
+        let starred = s.star != Star::None;
+        let here = matches!(s.star, Star::Here(_));
+        // starring needs a play space; unstarring doesn't
+        let can = starred || v.in_space;
+        let star = (inner.0, *y, inner.0 + b, *y + b);
+        let fill = if here {
+            GOLD
+        } else if can {
+            WHITE
+        } else {
+            art::CARD
+        };
+        chips.push((star.0, star.1, star.2, star.3, 14.0, fill));
+        hits.push((star, Hit::Star(i)));
+        star_glyph(segs, star.0 + b / 2.0, *y + b / 2.0 + 1.0, starred);
+        if v.star_tip == Some(i) {
+            let words = star_tip(s, v, &|k| {
+                v.sessions.iter().find(|r| r.i == k).map(|r| r.name.clone())
+            });
+            let lines = wrap(text, &words, 21.0, inner.1 - inner.0 - 40.0);
+            // (at least a row: it covers the row under it whole)
+            let h = (18.0 + lines.len() as f32 * 28.0).max(ROW_H);
+            let top = *y + b + ROW_GAP / 2.0;
+            tip = Some(((inner.0, top, inner.1, top + h), lines));
+        }
+        let x0 = star.2 + gap;
+        let pen = inner.1 - b - if deletable { b + gap } else { 0.0 };
+        let x1 = pen - gap;
+        chips.push((x0, *y, x1, *y + b, 14.0, if on { MINT } else { WHITE }));
+        hits.push(((x0, *y, x1, *y + b), Hit::Session(i)));
+        let detail = match s.star {
+            Star::Elsewhere(n) => format!("space {n}"),
+            Star::Here(n) => format!("space {n} · here"),
+            Star::None => s.detail.clone(),
+        };
+        let dw = text.width(&detail, 18.0);
+        let name = text.fit(&s.name, 26.0, x1 - x0 - dw - 46.0);
+        labels.push((x0 + 16.0, *y + 39.0, name, 26.0, INK));
+        labels.push((x1 - 14.0 - dw, *y + 37.0, detail, 18.0, GREY));
+        chips.push((pen, *y, pen + b, *y + b, 14.0, WHITE));
+        hits.push(((pen, *y, pen + b, *y + b), Hit::Rename(i)));
+        pencil_glyph(segs, pen + b / 2.0, *y + b / 2.0);
+        if deletable {
+            let armed = v.armed_delete == Some(i);
+            let x = inner.1 - b;
+            chips.push((x, *y, x + b, *y + b, 14.0, if armed { CORAL } else { PINK }));
+            hits.push(((x, *y, x + b, *y + b), Hit::Delete(i)));
+            let mark = if armed { "?" } else { "×" };
+            let mw = text.width(mark, 30.0);
+            labels.push((x + b / 2.0 - mw / 2.0, *y + 40.0, mark.into(), 30.0, INK));
+        }
+        *y += ROW_H + ROW_GAP;
+    }
+    let on = v.session.is_none();
+    chips.push((inner.0, *y, inner.1, *y + ROW_H, 14.0, if on { MINT } else { WHITE }));
+    hits.push(((inner.0, *y, inner.1, *y + ROW_H), Hit::NewSession));
+    labels.push((inner.0 + 20.0, *y + 39.0, "+  New session".into(), 26.0, INK));
+    *y += ROW_H + ROW_GAP;
+    if let Some(note) = &v.space_note {
+        for line in wrap(text, note, 20.0, inner.1 - inner.0 - 12.0) {
+            labels.push((inner.0 + 6.0, *y + 20.0, line, 20.0, INK));
+            *y += 28.0;
+        }
+        *y += 6.0;
+    }
+    // room for a tip under the last row
+    *y += 10.0;
+    let bh = 64.0;
+    button(
+        text,
+        ((inner.0, *y, inner.1, *y + bh), "Back", 28.0, LAVENDER, Hit::Back),
+        chips,
+        hits,
+        labels,
+    );
+    *y += bh + 6.0;
+    tip
+}
+
+/// What tapping a session's star does, in words.
+fn star_tip(s: &SessionRow, v: &View, name: &dyn Fn(usize) -> Option<String>) -> String {
+    match s.star {
+        Star::Here(n) => format!("Unstar: stop opening it when you enter play space {n} (the one you're in)."),
+        Star::Elsewhere(n) => format!("Starred in play space {n}. Tap to unstar it."),
+        Star::None if !v.in_space => {
+            "Stand inside a play space to star a session: it then opens whenever you enter that space."
+                .into()
+        }
+        Star::None => match v.starred_here.and_then(name) {
+            Some(o) => format!("Star: open this session here instead of “{o}”."),
+            None => "Star: open this session whenever you enter this play space.".into(),
+        },
+    }
+}
+
+/// Moving a play space's star from one session to another: ask first.
+#[allow(clippy::too_many_arguments)]
+fn star_page(
+    text: &Text,
+    s: &SessionRow,
+    other: &SessionRow,
+    v: &View,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    labels.push((inner.0 + 6.0, *y + 22.0, "STAR SESSION".into(), 20.0, GREY));
+    *y += 40.0;
+    let max = inner.1 - inner.0 - 12.0;
+    let _ = v;
+    let space = match other.star {
+        Star::Here(n) => format!("play space {n}, the one you're in"),
+        _ => "the play space you're in".into(),
+    };
+    let words = format!(
+        "“{}” opens in {space}. Switch it to “{}”? “{}” then no longer opens here by itself.",
+        other.name, s.name, other.name
+    );
+    for line in wrap(text, &words, 24.0, max) {
+        labels.push((inner.0 + 6.0, *y + 24.0, line, 24.0, INK));
+        *y += 34.0;
+    }
+    *y += 16.0;
+    let (bh, mid) = (74.0, (inner.0 + inner.1) / 2.0);
+    for (x0, x1, word, fill, hit) in [
+        (inner.0, mid - 6.0, "Cancel", LAVENDER, Hit::KeepStar),
+        (mid + 6.0, inner.1, "Switch", GOLD, Hit::ConfirmStar(s.i)),
+    ] {
+        let b = ((x0, *y, x1, *y + bh), word, 30.0, fill, hit);
+        button(text, b, chips, hits, labels);
+    }
+    *y += bh + 6.0;
 }
 
 /// The card behind it all, the chips, and the words on them: the image and its height.
@@ -608,6 +879,179 @@ fn paint_card(
 }
 
 type Label = (f32, f32, String, f32, [f32; 3]);
+
+/// A five-pointed star: an outline, or filled.
+fn star_glyph(segs: &mut Vec<art::Seg>, cx: f32, cy: f32, filled: bool) {
+    let pt = |k: usize, r: f32| {
+        let a = std::f32::consts::PI * (k as f32 / 5.0 - 0.5);
+        (cx + r * a.cos(), cy + r * a.sin())
+    };
+    let corner = |k: usize| pt(k, if k.is_multiple_of(2) { 17.0 } else { 7.5 });
+    for k in 0..10 {
+        let (a, b) = (corner(k), corner(k + 1));
+        segs.push((a.0, a.1, b.0, b.1, 2.0));
+        if filled {
+            // thick spokes to the points fill it
+            let half = ((cx + a.0) / 2.0, (cy + a.1) / 2.0);
+            segs.push((cx, cy, half.0, half.1, 5.0));
+            segs.push((cx, cy, a.0, a.1, 2.5));
+        }
+    }
+}
+
+/// A pencil: rename.
+fn pencil_glyph(segs: &mut Vec<art::Seg>, cx: f32, cy: f32) {
+    // along the diagonal: a (across), l (from the tip up to the end)
+    let p = |a: f32, l: f32| {
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        (cx - 12.0 + (l + a) * d, cy + 12.0 - (l - a) * d)
+    };
+    for (a, b) in [
+        (p(0.0, 0.0), p(-5.0, 9.0)),
+        (p(0.0, 0.0), p(5.0, 9.0)),
+        (p(-5.0, 9.0), p(5.0, 9.0)),
+        (p(-5.0, 9.0), p(-5.0, 34.0)),
+        (p(5.0, 9.0), p(5.0, 34.0)),
+        (p(-5.0, 34.0), p(5.0, 34.0)),
+        (p(-5.0, 27.0), p(5.0, 27.0)),
+    ] {
+        segs.push((a.0, a.1, b.0, b.1, 1.8));
+    }
+}
+
+/// `s` in lines of at most `max` pixels, broken between words.
+fn wrap(text: &Text, s: &str, px: f32, max: f32) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in s.split(' ') {
+        let line = lines.last_mut().unwrap();
+        let longer = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if line.is_empty() || text.width(&longer, px) <= max {
+            *line = longer;
+        } else {
+            lines.push(word.to_string());
+        }
+    }
+    lines.into_iter().map(|l| text.fit(&l, px, max)).collect()
+}
+
+/// A button: its chip, its tappable area, and its word in the middle.
+fn button(
+    text: &Text,
+    (rect, word, px, fill, hit): (Rect, &str, f32, [f32; 3], Hit),
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    let (x0, y0, x1, y1) = rect;
+    chips.push((x0, y0, x1, y1, 12.0, fill));
+    hits.push((rect, hit));
+    let w = text.width(word, px);
+    let base = (y0 + y1) / 2.0 + px * 0.36;
+    labels.push(((x0 + x1) / 2.0 - w / 2.0, base, word.into(), px, INK));
+}
+
+/// Deleting a session that belongs to a play space: say so first.
+fn delete_page(
+    text: &Text,
+    s: &SessionRow,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    labels.push((inner.0 + 6.0, *y + 22.0, "DELETE SESSION".into(), 20.0, GREY));
+    *y += 40.0;
+    let max = inner.1 - inner.0 - 12.0;
+    let q = text.fit(&s.name, 30.0, max - text.width("Delete “”?", 30.0));
+    labels.push((inner.0 + 6.0, *y + 30.0, format!("Delete “{q}”?"), 30.0, INK));
+    *y += 52.0;
+    let from = match s.star {
+        Star::Here(n) => format!("It will be removed from play space {n}, the one you're in."),
+        Star::Elsewhere(n) => format!("It will be removed from play space {n}."),
+        Star::None => String::new(),
+    };
+    let warning = format!(
+        "{from} Nothing will open there by itself until you star another session in it. \
+         The play space itself stays in SteamVR."
+    );
+    for line in wrap(text, warning.trim(), 22.0, max) {
+        labels.push((inner.0 + 6.0, *y + 22.0, line, 22.0, INK));
+        *y += 32.0;
+    }
+    *y += 16.0;
+    let (bh, mid) = (74.0, (inner.0 + inner.1) / 2.0);
+    for (x0, x1, word, fill, hit) in [
+        (inner.0, mid - 6.0, "Keep it", LAVENDER, Hit::KeepSession),
+        (mid + 6.0, inner.1, "Delete", CORAL, Hit::ConfirmDelete(s.i)),
+    ] {
+        let b = ((x0, *y, x1, *y + bh), word, 30.0, fill, hit);
+        button(text, b, chips, hits, labels);
+    }
+    *y += bh + 6.0;
+}
+
+/// The rename page: the name, and a keyboard for the laser.
+fn rename_page(
+    text: &Text,
+    t: &Typing,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    labels.push((inner.0 + 6.0, *y + 22.0, "RENAME SESSION".into(), 20.0, GREY));
+    *y += 36.0;
+    let width = inner.1 - inner.0;
+    let (kh, gap) = (54.0, 6.0);
+    // the name (its end, if it's too long to fit), and a button to start over
+    let clear = inner.1 - 92.0;
+    chips.push((inner.0, *y, clear - gap, *y + ROW_H, 14.0, WHITE));
+    let mut shown = format!("{}|", t.text);
+    while text.width(&shown, 28.0) > clear - inner.0 - 40.0 {
+        shown.remove(0);
+    }
+    labels.push((inner.0 + 16.0, *y + 39.0, shown, 28.0, INK));
+    let b = ((clear, *y, inner.1, *y + ROW_H), "Clear", 22.0, PINK, Hit::ClearName);
+    button(text, b, chips, hits, labels);
+    *y += ROW_H + 14.0;
+    let kw = (width - gap * 9.0) / 10.0;
+    for keys in ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-&."] {
+        for (k, c) in keys.chars().enumerate() {
+            let x = inner.0 + k as f32 * (kw + gap);
+            let up = if t.shift { c.to_ascii_uppercase() } else { c };
+            let r = (x, *y, x + kw, *y + kh);
+            let b = (r, &*up.to_string(), 26.0, WHITE, Hit::Key(c));
+            button(text, b, chips, hits, labels);
+        }
+        *y += kh + gap;
+    }
+    let side = 130.0;
+    for (x0, x1, word, fill, hit) in [
+        (inner.0, inner.0 + side, "Shift", if t.shift { MINT } else { WHITE }, Hit::Shift),
+        (inner.0 + side + gap, inner.1 - side - gap, "Space", WHITE, Hit::Key(' ')),
+        (inner.1 - side, inner.1, "Delete", WHITE, Hit::Backspace),
+    ] {
+        let b = ((x0, *y, x1, *y + kh), word, 22.0, fill, hit);
+        button(text, b, chips, hits, labels);
+    }
+    *y += kh + 18.0;
+    let (bh, mid) = (74.0, (inner.0 + inner.1) / 2.0);
+    let save = if t.name().is_some() { MINT } else { WHITE };
+    for (x0, x1, word, fill, hit) in [
+        (inner.0, mid - 6.0, "Cancel", LAVENDER, Hit::CancelRename),
+        (mid + 6.0, inner.1, "Save", save, Hit::SaveName),
+    ] {
+        let b = ((x0, *y, x1, *y + bh), word, 30.0, fill, hit);
+        button(text, b, chips, hits, labels);
+    }
+    *y += bh + 6.0;
+}
 
 /// The presets page: ready-made arrangements, kept as screens are added and removed.
 fn presets_page(
@@ -1276,6 +1720,12 @@ pub struct Menu {
     drag: Option<MenuDrag>,
     /// The immersion panel (render_panel), not the main menu.
     panel: bool,
+    /// What the laser is on.
+    hover: Option<Hit>,
+    /// Kept hidden (out of the play space with no Steam window open).
+    hidden: bool,
+    /// Move all is held.
+    moving_all: bool,
 }
 
 struct MenuDrag {
@@ -1290,6 +1740,9 @@ struct MenuDrag {
 #[derive(Debug, PartialEq)]
 pub enum MenuEvent {
     Tap(Hit),
+    /// Move all held down with this controller, and let go.
+    MoveAllGrab(u32),
+    MoveAllRelease,
     /// Moved: save where it is.
     Moved,
 }
@@ -1309,6 +1762,9 @@ impl Menu {
             last_upload: Instant::now() - Duration::from_secs(1),
             drag: None,
             panel: false,
+            hover: None,
+            hidden: false,
+            moving_all: false,
         };
         m.place.width_m = MENU_W_M;
         vr.set_transform(overlay, &m.place.transform())?;
@@ -1331,6 +1787,9 @@ impl Menu {
             last_upload: Instant::now() - Duration::from_secs(1),
             drag: None,
             panel: true,
+            hover: None,
+            hidden: false,
+            moving_all: false,
         })
     }
 
@@ -1386,7 +1845,9 @@ impl Menu {
                     self.hits = hits;
                     self.shown = Some(view);
                     self.last_upload = Instant::now();
-                    let _ = vr.show(self.overlay);
+                    if !self.hidden {
+                        let _ = vr.show(self.overlay);
+                    }
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -1408,8 +1869,33 @@ impl Menu {
         }
     }
 
+    /// Hide it, or show it again.
+    pub fn set_hidden(&mut self, vr: &Vr, hidden: bool) {
+        if hidden != self.hidden {
+            self.hidden = hidden;
+            if hidden {
+                vr.hide(self.overlay);
+                self.hover = None;
+            } else if self.h_px > 0 {
+                let _ = vr.show(self.overlay);
+            }
+        }
+    }
+
+    /// What the laser is on, if anything.
+    pub fn hovered(&self) -> Option<&Hit> {
+        self.hover.as_ref()
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits
+            .iter()
+            .find(|((x0, y0, x1, y1), _)| x >= *x0 && x <= *x1 && y >= *y0 && y <= *y1)
+            .map(|(_, h)| h.clone())
+    }
+
     pub fn dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.moving_all
     }
 
     /// Laser input on the panel, and moving it while its header is held.
@@ -1417,15 +1903,20 @@ impl Menu {
         let mut out = Vec::new();
         while let Some(ev) = vr.poll_overlay_event(self.overlay) {
             let t = ev.eventType;
-            if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
+            if t == sys::EVREventType_EVREventType_VREvent_MouseMove {
+                let m = unsafe { ev.data.mouse };
+                self.hover = self.hit_at(m.x, self.h_px as f32 - m.y);
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseLeave {
+                self.hover = None;
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
                 let m = unsafe { ev.data.mouse };
                 let (x, y) = (m.x, self.h_px as f32 - m.y); // laser y counts from the bottom
-                let hit = self
-                    .hits
-                    .iter()
-                    .find(|((x0, y0, x1, y1), _)| x >= *x0 && x <= *x1 && y >= *y0 && y <= *y1)
-                    .map(|(_, h)| h.clone());
+                let hit = self.hit_at(x, y);
                 match hit {
+                    Some(Hit::MoveAll) => {
+                        self.moving_all = true;
+                        out.push(MenuEvent::MoveAllGrab(ev.trackedDeviceIndex));
+                    }
                     Some(Hit::Header) => {
                         let dev = ev.trackedDeviceIndex;
                         if let Some(c) = vr.device_pose(dev) {
@@ -1447,6 +1938,9 @@ impl Menu {
                     Some(h) => out.push(MenuEvent::Tap(h)),
                     None => {}
                 }
+            } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp && self.moving_all {
+                self.moving_all = false;
+                out.push(MenuEvent::MoveAllRelease);
             } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp
                 && let Some(d) = self.drag.take()
                 && d.moved
@@ -1481,14 +1975,103 @@ impl Menu {
 mod tests {
     use super::*;
 
+    fn row(i: usize, name: &str, star: Star) -> SessionRow {
+        SessionRow {
+            i,
+            name: name.into(),
+            detail: "yesterday".into(),
+            star,
+        }
+    }
+
+    #[test]
+    fn spaces_rename_and_delete_pages() {
+        let t = Text::new();
+        let hits = |v: &View| -> Vec<Hit> { render(&t, v).2.into_iter().map(|h| h.1).collect() };
+        let mut v = view();
+        let h = hits(&v);
+        assert!(h.contains(&Hit::SessionsPage), "the main page: a way into the list");
+        assert!(!h.contains(&Hit::Star(1)) && !h.contains(&Hit::Session(1)));
+        v.sessions_page = true;
+        let h = hits(&v);
+        assert!(h.contains(&Hit::Star(1)) && h.contains(&Hit::Rename(1)));
+        assert!((0..3).all(|i| h.contains(&Hit::Session(i))), "every session, every space");
+        assert!(h.contains(&Hit::NewSession) && h.contains(&Hit::Back));
+        // the star's tip, in a space with a session and outside any
+        let tip = |v: &View| {
+            let s = &v.sessions[1];
+            star_tip(s, v, &|k| v.sessions.iter().find(|r| r.i == k).map(|r| r.name.clone()))
+        };
+        assert!(tip(&v).contains("instead of “Desk”"), "{}", tip(&v));
+        v.in_space = false;
+        assert!(tip(&v).starts_with("Stand inside a play space"));
+        v.star_tip = Some(0);
+        let (_, _, r) = render(&t, &v);
+        assert!(r.iter().any(|h| h.1 == Hit::Star(0)));
+        v.star_tip = None;
+        v.in_space = true;
+        // moving the space's star: asked first
+        v.confirm_star = Some(0);
+        let h = hits(&v);
+        assert!(h.contains(&Hit::ConfirmStar(0)) && h.contains(&Hit::KeepStar));
+        v.confirm_star = None;
+        v.confirm_delete = Some(2);
+        let h = hits(&v);
+        assert!(h.contains(&Hit::ConfirmDelete(2)) && h.contains(&Hit::KeepSession));
+        assert!(!h.contains(&Hit::Main));
+        v.typing = Some(Typing::new(1, "Desk"));
+        let h = hits(&v);
+        assert!(h.contains(&Hit::Key('q')) && h.contains(&Hit::Key(' ')));
+        assert!(h.contains(&Hit::SaveName) && h.contains(&Hit::CancelRename));
+        // nothing sticks out of the panel or overlaps (but the header, which the toggle's on)
+        for v in [view(), v] {
+            let (_, hp, r) = render(&t, &v);
+            for (k, (a, _)) in r.iter().enumerate() {
+                assert!(a.0 >= 0.0 && a.2 <= MENU_W_PX as f32 && a.3 <= hp as f32);
+                for (b, _) in r[k + 1..].iter().filter(|h| h.1 != Hit::Header) {
+                    assert!(a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1 || k < 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typing_a_name() {
+        let mut t = Typing::new(0, "Session 1");
+        t.clear();
+        assert_eq!(t.name(), None);
+        t.key(' ');
+        for c in "home office".chars() {
+            t.key(c);
+        }
+        assert_eq!(t.name().as_deref(), Some("Home Office"));
+        t.delete();
+        t.key('x');
+        assert_eq!(t.text, "Home Officx");
+        for _ in 0..40 {
+            t.key('a');
+        }
+        assert_eq!(t.text.chars().count(), NAME_MAX);
+    }
+
     fn view() -> View {
         View {
             hosts: vec!["MacBook Pro".into(), "Studio".into()],
             host: Some("MacBook Pro".into()),
             sessions: vec![
-                (1, "Desk".into(), "3 screens".into()),
-                (0, "Couch".into(), "1 screen".into()),
+                row(1, "Desk", Star::Here(1)),
+                row(0, "Couch", Star::None),
+                row(2, "Living room with a long name", Star::Elsewhere(2)),
             ],
+            sessions_page: false,
+            in_space: true,
+            starred_here: Some(1),
+            star_tip: None,
+            confirm_star: None,
+            space: "In play space 1".into(),
+            space_note: None,
+            confirm_delete: None,
+            typing: None,
             session: Some(1),
             active: Some(1),
             conn: Conn::Connected("MacBook Pro".into()),
@@ -1540,10 +2123,15 @@ mod tests {
         let (img, h, hits) = render(&t, &view());
         assert_eq!(img.len(), (MENU_W_PX * h * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::NewSession) && has(Hit::Recenter));
-        assert!(has(Hit::Arrange));
+        assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::SessionsPage) && has(Hit::Recenter));
+        assert!(has(Hit::Arrange) && has(Hit::MoveAll));
         assert!(has(Hit::Close) && has(Hit::ImmersionPage) && !has(Hit::PeekPage));
-        assert!(has(Hit::Host("Studio".into())) && has(Hit::Session(0)));
+        assert!(has(Hit::Host("Studio".into())));
+        let mut v = view();
+        v.sessions_page = true;
+        let (_, _, hits) = render(&t, &v);
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(has(Hit::Session(0)));
         assert!(has(Hit::Delete(0)), "other sessions can be deleted");
         assert!(!has(Hit::Delete(1)), "not the one in use");
         // folded: just the header
@@ -1634,7 +2222,22 @@ mod tests {
             let mut v7 = view();
             v7.immersion_page = true;
             v7.look = crate::immersion::FIRST_PHOTO + 2;
-            for (k, vv) in [view(), v2, v3.clone(), view(), v3, v4, v5, v6, v7]
+            let mut v8 = view();
+            v8.sessions_page = true;
+            v8.star_tip = Some(0);
+            v8.space_note = Some("SteamVR hasn't recognised a play space here. Look around for a moment, or set one up in SteamVR, then star it again.".into());
+            let mut v9 = view();
+            v9.confirm_delete = Some(2);
+            let mut v10 = view();
+            v10.typing = Some(Typing::new(1, "Home Office"));
+            let mut v11 = view();
+            v11.confirm_star = Some(0);
+            let mut v12 = view();
+            v12.sessions_page = true;
+            v12.in_space = false;
+            v12.starred_here = None;
+            v12.star_tip = Some(0);
+            for (k, vv) in [view(), v2, v8, view(), v3, v4, v5, v6, v7, v9, v10, v11, v12]
                 .iter()
                 .enumerate()
             {
