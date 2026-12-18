@@ -16,7 +16,7 @@ layout(push_constant) uniform Push {
     vec4 fc;   // the face's centre; w: number of zones (0..4)
     vec4 fx;   // from the centre to the face's right edge; w: feather (metres)
     vec4 fy;   // from the centre to the face's top edge; w: the look (see LOOKS in immersion.rs)
-    vec4 eye0; // left eye; w: a photo's turn (fraction of a full turn, to the left)
+    vec4 eye0; // left eye; w: the look's turn (fraction of a full turn, to the right)
     vec4 eye1; // right eye
     vec4 ctr;  // the box's centre (the look is seen from here); w: mode
     float z[36]; // per zone: centre, half width vector, half height vector (9 floats)
@@ -211,14 +211,21 @@ vec3 look(vec3 d, int k) {
 
 // a 360° photo: the image's centre is ahead (-Z), its top straight up
 vec3 photo(vec3 d) {
-    float u = 0.5 + atan(d.x, -d.z) / (2.0 * PI) + pc.eye0.w;
+    float u = 0.5 + atan(d.x, -d.z) / (2.0 * PI);
     float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
     return textureLod(pano, vec2(u, v), 0.0).rgb;
 }
 
+// d turned about the vertical by a radians (from ahead, -Z, towards the right, +X)
+vec3 turned(vec3 d, float a) {
+    float c = cos(a), s = sin(a);
+    return vec3(d.x * c - d.z * s, d.y, d.z * c + d.x * s);
+}
+
 vec3 base_at(vec2 q, int k) {
     vec3 p = pc.fc.xyz + (q.x * 2.0 - 1.0) * pc.fx.xyz + (1.0 - q.y * 2.0) * pc.fy.xyz;
-    vec3 dir = normalize(p - pc.ctr.xyz);
+    // the look turned (each look, drawn or photo, can be turned to face your room)
+    vec3 dir = turned(normalize(p - pc.ctr.xyz), pc.eye0.w * 2.0 * PI);
     return k >= PHOTO ? photo(dir) : look(dir, k);
 }
 

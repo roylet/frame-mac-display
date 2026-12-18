@@ -18,7 +18,7 @@ use tracing::{info, warn};
 use crate::catalog;
 use crate::gpu::{Gpu, Job, Painter, SURROUND_FRAG, SlotSize, Staged};
 use crate::layout::Placement;
-use crate::openvr::{OverlayHandle, Vr, sys::HmdMatrix34_t};
+use crate::openvr::{OverlayHandle, Vr, sys, sys::HmdMatrix34_t};
 
 /// Half the box's size, metres: far enough that the sky barely moves as you lean.
 const R: f32 = 10.0;
@@ -251,6 +251,34 @@ const FACES: [([f32; 3], [f32; 3]); 6] = [
 ];
 
 type V3 = [f32; 3];
+
+/// `v` turned about the vertical by `a` radians, from ahead (-Z) towards the right (+X): the
+/// same turn as the shader's `turned`.
+fn turned(v: V3, a: f32) -> V3 {
+    let (s, c) = a.sin_cos();
+    [v[0] * c - v[2] * s, v[1], v[2] * c + v[0] * s]
+}
+
+/// A photo look's own turn (its best view ahead); 0 for the drawn looks.
+fn own_turn(look: usize) -> f32 {
+    look.checked_sub(FIRST_PHOTO)
+        .and_then(|i| PHOTOS.get(i))
+        .map_or(0.0, |p| p.turn)
+}
+
+/// A turned look is drawn again with its new turn once it has stayed put this long (until
+/// then the faces themselves are turned: instant, but only while there are no holes).
+const TURN_SETTLE: Duration = Duration::from_millis(250);
+
+/// The laser on the surround (while it can be turned: see `set_grabbable`).
+#[derive(Debug, PartialEq)]
+pub enum Grab {
+    /// The trigger pressed with this controller, and let go.
+    Down(u32),
+    Up,
+    /// The thumbstick pushed sideways (right is positive).
+    Stick(f32),
+}
 
 fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -532,6 +560,18 @@ pub struct Immersion {
     /// again; a download is, after a while (or when picked again).
     broken: Vec<usize>,
     failed: Option<(usize, Instant, String)>,
+    /// Turning the look (fractions of a turn): what the faces on show were drawn with, what
+    /// the drawing under way is drawn with (None: no new looks in it), what the last looks
+    /// asked for were drawn with, and the turn wanted now (and since when).
+    turn_shown: f32,
+    turn_pending: Option<f32>,
+    turn_req: f32,
+    want_turn: f32,
+    turn_moved: Instant,
+    /// The faces' own turn (radians), making up for `want_turn` − `turn_shown`, and the
+    /// windows on show (turned with them).
+    spin: f32,
+    windows_shown: [Option<Window>; 6],
 }
 
 /// The painter's slot for face `k`'s window.
@@ -598,6 +638,13 @@ impl Immersion {
             loading_part: None,
             broken: Vec::new(),
             failed: None,
+            turn_shown: 0.0,
+            turn_pending: None,
+            turn_req: 0.0,
+            want_turn: 0.0,
+            turn_moved: Instant::now(),
+            spin: 0.0,
+            windows_shown: [None; 6],
         })
     }
 
@@ -611,9 +658,16 @@ impl Immersion {
         self.base_for = None;
     }
 
+    /// A direction on the box as shown: turned the other way to `spin` (so the look on it
+    /// turns by `spin`).
+    fn spun(&self, v: V3) -> V3 {
+        turned(v, -self.spin)
+    }
+
     fn place_faces(&self, vr: &Vr) {
         for (k, &h) in self.overlays.iter().enumerate() {
             let (off, x, y, z) = face_axes(k);
+            let (off, x, y, z) = (self.spun(off), self.spun(x), self.spun(y), self.spun(z));
             let c = add(self.centre, off);
             let m = HmdMatrix34_t {
                 m: [0, 1, 2].map(|i| [x[i], y[i], z[i], c[i]]),
@@ -633,8 +687,10 @@ impl Immersion {
             let f = face_plane(self.centre, k);
             let p = window_plane(&f, w);
             let (_, x, y, z) = face_axes(k);
+            let (x, y, z) = (self.spun(x), self.spun(y), self.spun(z));
+            let c = add(self.centre, self.spun(sub(p.c, self.centre)));
             let m = HmdMatrix34_t {
-                m: [0, 1, 2].map(|i| [x[i], y[i], z[i], p.c[i]]),
+                m: [0, 1, 2].map(|i| [x[i], y[i], z[i], c[i]]),
             };
             let _ = vr.set_transform(h, &m);
             let _ = vr.set_width(h, 2.0 * p.half);
@@ -649,16 +705,29 @@ impl Immersion {
         gpu: &Gpu,
         zones: &[Placement],
         look: usize,
+        user_turn: Option<f32>,
     ) -> Result<()> {
         // hand over what's finished: faces, windows and where they go, all at once
         if let Some(done) = self.painter.poll(gpu)? {
-            if self.place_pending {
+            // new looks: drawn with their turn, the faces no longer need turning for it
+            let turned_now = if let Some(t) = self.turn_pending.take() {
+                self.turn_shown = t;
+                self.spin = (self.want_turn - t) * std::f32::consts::TAU;
+                true
+            } else {
+                false
+            };
+            if self.place_pending || turned_now {
                 self.place_faces(vr);
                 self.place_pending = false;
             }
             let windows = self.windows_pending.take();
             if let Some(w) = &windows {
+                self.windows_shown = *w;
                 self.place_windows(vr, w);
+            } else if turned_now {
+                let w = self.windows_shown;
+                self.place_windows(vr, &w);
             }
             for (slot, mut tex) in done {
                 let h = if slot < 6 {
@@ -697,6 +766,21 @@ impl Immersion {
                 (self.stats, self.stats_at) = ((0, 0.0, 0.0, 0), Instant::now());
             }
         }
+        // the look being turned: the faces turn at once (no drawing), between drawings of it
+        if let Some((shown, _)) = self.base_for {
+            let want = self.turn_of(shown, user_turn);
+            if want != self.want_turn {
+                self.want_turn = want;
+                self.turn_moved = Instant::now();
+            }
+            let spin = (want - self.turn_shown) * std::f32::consts::TAU;
+            if self.turn_pending.is_none() && (spin - self.spin).abs() > 1e-5 {
+                self.spin = spin;
+                self.place_faces(vr);
+                let w = self.windows_shown;
+                self.place_windows(vr, &w);
+            }
+        }
         if self.painter.busy() {
             return Ok(());
         }
@@ -722,7 +806,9 @@ impl Immersion {
         }
         let zv: Vec<[V3; 3]> = zones.iter().take(MAX_ZONES).map(zone_vectors).collect();
         // the looks: drawn again only for a new look or a new centre (the costly part)
-        let bases = self.base_for != Some((look, centre));
+        let turn = self.turn_of(look, user_turn);
+        let turn_due = turn != self.turn_req && self.turn_moved.elapsed() >= TURN_SETTLE;
+        let bases = self.base_for != Some((look, centre)) || turn_due;
         let zones_changed = self.holes_for.as_ref() != Some(&zv);
         let moved = (0..2).any(|i| len(sub(eyes[i], self.drawn_eyes[i])) > EYE_EPS_M);
         let due = self.painted_at.elapsed() >= MIN_REPAINT;
@@ -760,20 +846,20 @@ impl Immersion {
         for k in 0..6 {
             let f = face_plane(centre, k);
             if bases {
-                jobs_push.push((k, BASE, plane_push(&f, centre, &eyes, &[], look, 0.0, self.turn(look)), Vec::new()));
+                jobs_push.push((k, BASE, plane_push(&f, centre, &eyes, &[], look, 0.0, turn), Vec::new()));
             }
             if bases || windows[k] != self.windows[k] {
                 // the face: its look, cut where its window goes (a little inside it, so the
                 // window's overlay covers the cut's edge)
                 let cut: Vec<[u32; 4]> = windows[k].map(window_cut).unwrap_or_default();
-                jobs_push.push((k, CUT, plane_push(&f, centre, &eyes, &[], look, 1.0, self.turn(look)), cut));
+                jobs_push.push((k, CUT, plane_push(&f, centre, &eyes, &[], look, 1.0, turn), cut));
             }
             if let Some(w) = windows[k] {
                 let wp = window_plane(&f, w);
                 if bases || windows[k] != self.windows[k] {
-                    jobs_push.push((window_slot(k), BASE, plane_push(&wp, centre, &eyes, &[], look, 0.0, self.turn(look)), Vec::new()));
+                    jobs_push.push((window_slot(k), BASE, plane_push(&wp, centre, &eyes, &[], look, 0.0, turn), Vec::new()));
                 }
-                jobs_push.push((window_slot(k), OUT, plane_push(&wp, centre, &eyes, &zv, look, 1.0, self.turn(look)), Vec::new()));
+                jobs_push.push((window_slot(k), OUT, plane_push(&wp, centre, &eyes, &zv, look, 1.0, turn), Vec::new()));
             }
         }
         if jobs_push.is_empty() {
@@ -802,10 +888,59 @@ impl Immersion {
         }
         self.windows = windows;
         self.base_for = Some((look, centre));
+        if bases {
+            self.turn_req = turn;
+            self.turn_pending = Some(turn);
+        }
         self.holes_for = Some(zv);
         self.drawn_eyes = eyes;
         self.painted_at = Instant::now();
         Ok(())
+    }
+
+    /// The turn to draw `look` with: its own plus the one you gave it (`user`), or by default
+    /// its own plus where you faced when it was picked (photos) or none (drawn looks).
+    fn turn_of(&self, look: usize, user: Option<f32>) -> f32 {
+        match user {
+            Some(u) => own_turn(look) + u,
+            None => self.turn(look),
+        }
+    }
+
+    /// The turn you'd give `look` to see it as it is now (where turning it starts from).
+    pub fn turn_now(&self, look: usize) -> f32 {
+        self.turn(look) - own_turn(look)
+    }
+
+    /// Let the laser grab the surround (to turn it: see `grabs`), or pass through it.
+    pub fn set_grabbable(&self, vr: &Vr, on: bool) {
+        for &h in &self.overlays {
+            if on {
+                if let Err(e) = vr.enable_mouse(h, 1.0, 1.0) {
+                    warn!("full immersion: can't grab the surround: {e:#}");
+                }
+            } else {
+                vr.disable_mouse(h);
+            }
+        }
+    }
+
+    /// What the laser did on the surround since last time.
+    pub fn grabs(&self, vr: &Vr) -> Vec<Grab> {
+        let mut out = Vec::new();
+        for &h in &self.overlays {
+            while let Some(ev) = vr.poll_overlay_event(h) {
+                let t = ev.eventType;
+                if t == sys::EVREventType_EVREventType_VREvent_MouseButtonDown {
+                    out.push(Grab::Down(ev.trackedDeviceIndex));
+                } else if t == sys::EVREventType_EVREventType_VREvent_MouseButtonUp {
+                    out.push(Grab::Up);
+                } else if t == sys::EVREventType_EVREventType_VREvent_ScrollSmooth {
+                    out.push(Grab::Stick(unsafe { ev.data.scroll }.xdelta));
+                }
+            }
+        }
+        out
     }
 
     /// A photo look's turn (0 for the drawn looks).
@@ -856,8 +991,7 @@ impl Immersion {
                         // ahead of you: the forward direction is the pose's -Z column
                         let f = [-hmd.m[0][2], -hmd.m[2][2]];
                         let facing = f[0].atan2(-f[1]) / std::f32::consts::TAU;
-                        let own = PHOTOS.get(look - FIRST_PHOTO).map_or(0.0, |p| p.turn);
-                        self.photo = Some((look, own - facing));
+                        self.photo = Some((look, own_turn(look) - facing));
                         self.failed = None;
                         info!(
                             "full immersion: photo \"{}\" ({w}x{h}) in {:.0} ms",
@@ -952,6 +1086,18 @@ impl Immersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turning_goes_right_like_the_shader() {
+        // ahead (-Z) turned a quarter turn faces right (+X), as surround.frag's turned()
+        let q = std::f32::consts::FRAC_PI_2;
+        let v = turned([0.0, 0.0, -1.0], q);
+        assert!((v[0] - 1.0).abs() < 1e-6 && v[2].abs() < 1e-6, "{v:?}");
+        // and back again
+        let b = turned(v, -q);
+        assert!((b[2] + 1.0).abs() < 1e-6 && b[0].abs() < 1e-6, "{b:?}");
+        assert_eq!(own_turn(0), 0.0);
+    }
 
     #[test]
     fn every_photo_decodes() {

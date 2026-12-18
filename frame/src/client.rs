@@ -57,6 +57,8 @@ const BAR_FADED: f32 = 0.03;
 /// Thumbstick on a screen: radians around you, and metres up, per unit of stick per event.
 const STICK_TURN: f32 = 0.008;
 const STICK_LIFT: f32 = 0.006;
+/// Turning Full immersion's view with the thumbstick: turns per unit of stick per event.
+const STICK_VIEW_TURN: f32 = 0.0025;
 /// Move-all held, thumbstick: metres per unit of stick per event (fine re-align).
 const GROUP_NUDGE_M: f32 = 0.0015;
 /// Tap × twice within this time to remove a display.
@@ -1718,6 +1720,12 @@ struct GroupDrag {
 
 /// Which way a controller points, as a yaw about the vertical axis (same convention as
 /// `Placement::yaw`).
+/// Where a controller's laser points, around you: radians from ahead (-Z) towards the right
+/// (+X), as the immersion looks turn.
+fn laser_heading(c: &sys::HmdMatrix34_t) -> f32 {
+    (-c.m[0][2]).atan2(c.m[2][2])
+}
+
 fn controller_yaw(c: &sys::HmdMatrix34_t) -> f32 {
     let (fx, fz) = (-c.m[0][2], -c.m[2][2]);
     fx.atan2(fz)
@@ -1914,6 +1922,12 @@ fn show(
     let mut to_steam = false;
     let mut opened = false;
     let mut screens_away = false;
+    // Turning Full immersion's view: everything else hides; the trigger held on the view (the
+    // controller, the laser's heading when pressed and the view's turn then), and whether the
+    // screens are hidden for it
+    let mut orienting = false;
+    let mut orient_drag: Option<(u32, f32, f32)> = None;
+    let mut orient_hid = false;
     let mut icon_shown = hidden;
     // Where you left from: the space, and where the menu and the icon were.
     let mut left: Option<(u64, Placement, [f32; 3])> = None;
@@ -2097,7 +2111,7 @@ fn show(
                                 s.pinned = true;
                                 s.upload_bar_if(&vr, true);
                             }
-                            if hidden || screens_away {
+                            if hidden || screens_away || orienting {
                                 s.set_hidden(&vr, true);
                             }
                         }
@@ -2265,7 +2279,13 @@ fn show(
             if outing.hides_screens() != screens_away {
                 screens_away = outing.hides_screens();
                 for s in screens.iter_mut() {
-                    s.set_hidden(&vr, hidden || screens_away);
+                    s.set_hidden(&vr, hidden || screens_away || orienting);
+                }
+            }
+            if orienting != orient_hid {
+                orient_hid = orienting;
+                for s in screens.iter_mut() {
+                    s.set_hidden(&vr, hidden || screens_away || orienting);
                 }
             }
             // out of the space: the menu (and the icon) only beside an open Steam window
@@ -2306,7 +2326,10 @@ fn show(
                     }
                 }
             }
-            menu.set_hidden(&vr, screens_away && !beside_steam && !menu.dragging());
+            menu.set_hidden(
+                &vr,
+                (screens_away && !beside_steam && !menu.dragging()) || orienting,
+            );
             let icon_on = if screens_away {
                 beside_steam && conn != Conn::Idle
             } else {
@@ -2484,7 +2507,7 @@ fn show(
                 place_stash(&vr, stash, stash_pos);
             }
             for s in screens.iter_mut() {
-                let hidden = hidden || screens_away;
+                let hidden = hidden || screens_away || orienting;
                 s.show_badge(&vr, arranging && !hidden);
                 s.update_bar(&vr, arranging, hidden, frame_dt);
                 s.update_size(&vr, hidden);
@@ -2557,7 +2580,7 @@ fn show(
             marks.push(("screens", Instant::now()));
             // Peek zones: the active session's, shown while peek is on and the screens aren't
             // tucked away (tucked away, they go too: no peeks, no holes, no frames).
-            let zones_on = layouts.peek && !hidden && !screens_away;
+            let zones_on = layouts.peek && !hidden && !screens_away && !orienting;
             if zones_for != Some(layouts.active) {
                 for z in zones.drain(..) {
                     z.destroy(&vr);
@@ -2646,6 +2669,50 @@ fn show(
                     }
                 }
             }
+            // turning the view: only while it's there to see
+            if orienting && (immersion.is_none() || opened || screens_away) {
+                orienting = false;
+                orient_drag = None;
+                if let Some(im) = immersion.as_ref() {
+                    im.set_grabbable(&vr, false);
+                }
+            }
+            if orienting && let Some(im) = immersion.as_ref() {
+                let name = crate::immersion::look_name(layouts.look).to_string();
+                let now = layouts
+                    .look_turns
+                    .get(&name)
+                    .copied()
+                    .unwrap_or_else(|| im.turn_now(layouts.look));
+                for g in im.grabs(&vr) {
+                    match g {
+                        crate::immersion::Grab::Down(dev) => {
+                            orient_drag = vr.device_pose(dev).map(|c| (dev, laser_heading(&c), now));
+                        }
+                        crate::immersion::Grab::Up => {
+                            if orient_drag.take().is_some() {
+                                dirty_since.get_or_insert(Instant::now());
+                            }
+                        }
+                        // pushed right: the view goes right
+                        crate::immersion::Grab::Stick(x) if orient_drag.is_none() => {
+                            let t = layouts.look_turns.get(&name).copied().unwrap_or(now);
+                            layouts.look_turns.insert(name.clone(), t - x * STICK_VIEW_TURN);
+                            dirty_since.get_or_insert(Instant::now());
+                        }
+                        crate::immersion::Grab::Stick(_) => {}
+                    }
+                }
+                // held: what was under the laser stays under it
+                if let Some((dev, h0, t0)) = orient_drag
+                    && let Some(c) = vr.device_pose(dev)
+                {
+                    let tau = std::f32::consts::TAU;
+                    let d = (h0 - laser_heading(&c) + std::f32::consts::PI).rem_euclid(tau)
+                        - std::f32::consts::PI;
+                    layouts.look_turns.insert(name, t0 + d / tau);
+                }
+            }
             if !opened && let Some(im) = immersion.as_mut() {
                 let places: Vec<_> = if zones_on {
                     zones.iter().map(|z| z.place).collect()
@@ -2653,7 +2720,16 @@ fn show(
                     Vec::new()
                 };
                 if let Err(e) =
-                    im.tick(&vr, &gpu, &places, layouts.look)
+                    im.tick(
+                        &vr,
+                        &gpu,
+                        &places,
+                        layouts.look,
+                        layouts
+                            .look_turns
+                            .get(crate::immersion::look_name(layouts.look))
+                            .copied(),
+                    )
                 {
                     warn!("full immersion: {e:#}");
                     immersion_failed = Some(format!("{e:#}"));
@@ -2869,6 +2945,29 @@ fn show(
                         }
                         areas = area_files.as_ref().map(|f| f.list()).unwrap_or_default();
                         areas_read = Instant::now();
+                    }
+                    MenuEvent::Tap(Hit::Orient) => {
+                        if let Some(im) = immersion.as_ref() {
+                            orienting = true;
+                            orient_drag = None;
+                            im.set_grabbable(&vr, true);
+                            info!("turning the immersion view");
+                        }
+                    }
+                    MenuEvent::Tap(Hit::OrientDone) => {
+                        orienting = false;
+                        orient_drag = None;
+                        if let Some(im) = immersion.as_ref() {
+                            im.set_grabbable(&vr, false);
+                        }
+                        dirty_since.get_or_insert(Instant::now());
+                    }
+                    MenuEvent::Tap(Hit::OrientReset) => {
+                        orient_drag = None;
+                        layouts
+                            .look_turns
+                            .remove(crate::immersion::look_name(layouts.look));
+                        dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::MenuFade) => {
                         layouts.menu_fade = !layouts.menu_fade;
@@ -3440,6 +3539,10 @@ fn show(
                 mac: mac_settings.clone(),
                 bars_pinned: layouts.bars_pinned,
                 menu_fade: layouts.menu_fade,
+                orienting,
+                look_turned: layouts
+                    .look_turns
+                    .contains_key(crate::immersion::look_name(layouts.look)),
                 areas_page,
                 areas: areas
                     .iter()

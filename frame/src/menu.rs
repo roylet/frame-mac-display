@@ -275,6 +275,10 @@ pub struct View {
     pub off_when_removed: bool,
     /// Menus fade while the laser isn't on them.
     pub menu_fade: bool,
+    /// Turning Full immersion's view (the panel shows only that), and whether this look has
+    /// been turned (it can be reset).
+    pub orienting: bool,
+    pub look_turned: bool,
     /// The play areas page: SteamVR's play areas; the one asked about before removing it;
     /// whether the last one removed can be put back; what removing one did.
     pub areas_page: bool,
@@ -352,6 +356,11 @@ pub enum Hit {
     Update,
     /// Menus fade, or are always solid.
     MenuFade,
+    /// Turn Full immersion's view (everything else hides; drag the view or push the
+    /// thumbstick); finished; back to how the look opens by itself.
+    Orient,
+    OrientDone,
+    OrientReset,
     /// The play areas page; remove one (asks first); the answers; put back the last removed.
     AreasPage,
     ForgetArea(u64),
@@ -1463,6 +1472,28 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     let mut chips: Vec<Chip> = Vec::new();
     let mut labels: Vec<Label> = Vec::new();
     let mut y = PAD;
+    if v.orienting {
+        labels.push((inner.0 + 6.0, y + 22.0, "TURN THE VIEW".into(), 20.0, GREY));
+        y += 36.0;
+        let how = "Point at the view, hold the trigger and drag it round you. \
+                   Or push the thumbstick left or right.";
+        for line in wrap(text, how, 22.0, inner.1 - inner.0 - 12.0) {
+            labels.push((inner.0 + 6.0, y + 22.0, line, 22.0, INK));
+            y += 32.0;
+        }
+        y += 12.0;
+        let (bh, mid) = (70.0, (inner.0 + inner.1) / 2.0);
+        if v.look_turned {
+            let r = (inner.0, y, mid - 6.0, y + bh);
+            button(text, (r, "Reset", 28.0, WHITE, Hit::OrientReset), &mut chips, &mut hits, &mut labels);
+        }
+        let x0 = if v.look_turned { mid + 6.0 } else { inner.0 };
+        let r = (x0, y, inner.1, y + bh);
+        button(text, (r, "Done", 28.0, MINT, Hit::OrientDone), &mut chips, &mut hits, &mut labels);
+        y += bh + 4.0;
+        let (img, h_px) = paint_card(text, chips, &[], labels, y);
+        return (img, h_px, hits);
+    }
     labels.push((inner.0 + 6.0, y + 22.0, "FULL IMMERSION".into(), 20.0, GREY));
     y += 36.0;
     looks_section(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
@@ -1481,6 +1512,16 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         let tw = text.width(s, 22.0);
         labels.push((x0 + third / 2.0 - tw / 2.0, y + 37.0, s.into(), 22.0, INK));
     }
+    y += ROW_H + ROW_GAP;
+    // turn the view to face your room
+    chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
+    hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::Orient));
+    labels.push((inner.0 + 20.0, y + 38.0, "Turn the view".into(), 24.0, INK));
+    if v.look_turned {
+        let cw = text.width("Turned", 20.0);
+        labels.push((inner.1 - 56.0 - cw, y + 37.0, "Turned".into(), 20.0, GREY));
+    }
+    labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
     y += ROW_H + ROW_GAP;
     // peek zones: their page (in the menu)
     chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
@@ -2197,6 +2238,8 @@ mod tests {
             update_ready: true,
             off_when_removed: true,
             menu_fade: true,
+            orienting: false,
+            look_turned: false,
             areas_page: false,
             areas: vec![
                 AreaRow {
@@ -2260,7 +2303,7 @@ mod tests {
         assert_eq!(img.len(), (MENU_W_PX * hp * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::AddZone) && has(Hit::ManageZones) && has(Hit::ImmersionToggle));
-        assert!(has(Hit::PeekPage));
+        assert!(has(Hit::PeekPage) && has(Hit::Orient));
         assert!((0..crate::immersion::tab_count()).all(|t| has(Hit::LookTab(t))));
         assert!(crate::immersion::tab_looks(0).iter().all(|&i| has(Hit::Look(i))));
         v.look_tab = 2;
@@ -2274,6 +2317,20 @@ mod tests {
         }
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(crate::immersion::tab_looks(2).iter().all(|&i| has(Hit::Look(i))));
+        // turning the view: just Done (and Reset once it's turned)
+        let mut v = view();
+        v.immersion = true;
+        v.orienting = true;
+        let (_, _, hits) = render_panel(&t, &v);
+        assert_eq!(hits.iter().map(|h| &h.1).collect::<Vec<_>>(), [&Hit::OrientDone]);
+        v.look_turned = true;
+        let (img, h, hits) = render_panel(&t, &v);
+        assert!(hits.iter().any(|(_, h)| *h == Hit::OrientReset));
+        if let Ok(path) = std::env::var("MENU_PPM") {
+            let mut ppm = format!("P6\n{MENU_W_PX} {h}\n255\n").into_bytes();
+            ppm.extend(img.chunks(4).flat_map(|p| [p[0], p[1], p[2]]));
+            std::fs::write(format!("{path}.orient.ppm"), ppm).unwrap();
+        }
         // the play areas page: not the one you're in; put back once one is removed
         let mut v = view();
         v.areas_page = true;

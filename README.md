@@ -129,7 +129,11 @@ don't reach the app.
   - After you disconnect by hand, entering a space only picks its session: tap **Connect**.
 - **Full immersion:** switches it on and off. While it's on, its panel hangs under the menu with
   the looks (drawn ones, built-in photos, and photos to download, by tab), **+ Zone**,
-  **Manage** and **Exit**, and **Peek zones** for their settings.
+  **Manage** and **Exit**, **Turn the view**, and **Peek zones** for their settings.
+  - **Turn the view:** the screens, peek zones and menu hide so you see the whole view. Point
+    at it, hold the trigger and drag it round you, or push the thumbstick left or right; then
+    **Done**. Each look keeps its own turn (**Reset** puts it back to opening with its best
+    view ahead of you).
 - **Bring to me:** every screen comes back in front of you, if any got lost.
 - **Move all:** hold it and drag: the screens, peek zones and the menu move together, like the
   move-all button under a screen.

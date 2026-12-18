@@ -535,6 +535,10 @@ pub struct Layouts {
     /// Menus fade while the laser isn't on them (on by default).
     #[serde(default = "yes")]
     pub menu_fade: bool,
+    /// Full immersion: how each look is turned to face your room (fractions of a turn to the
+    /// right, by look name); a look not in it opens with its best view ahead of you.
+    #[serde(default)]
+    pub look_turns: HashMap<String, f32>,
     /// All screens tucked away (the tuck-away button); `stash` is where their
     /// restore icon was left.
     #[serde(default)]
@@ -626,6 +630,7 @@ impl Default for Layouts {
             space: "room".into(),
             bars_pinned: false,
             menu_fade: true,
+            look_turns: HashMap::new(),
             hidden: false,
             stash: None,
             stash_view: None,
