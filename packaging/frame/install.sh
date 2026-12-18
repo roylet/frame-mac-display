@@ -5,8 +5,9 @@
 #   ./packaging/frame/install.sh --uninstall --purge   ...and the layout too
 # Options: --steam-library adds it to the Steam library without asking (restarts Steam),
 #          --no-steam-library never asks. Without either it asks, if run in a terminal.
-# It then starts with SteamVR; the dashboard's "+" menu entry "Frame Display" opens it or brings
-# its menu to you.
+#          --autostart: start it with SteamVR. Off for a new install; an update keeps the
+#          setting (Settings → Start with SteamVR in its menu switches it).
+# The dashboard's "+" menu entry "Frame Display" opens it or brings its menu to you.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 data="$HOME/.local/share/frame-mac-display"
@@ -21,6 +22,7 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 
 library=ask
+autostart=keep
 uninstall=false purge=false
 for a in "$@"; do
     case "$a" in
@@ -28,6 +30,7 @@ for a in "$@"; do
         --purge) purge=true ;;
         --steam-library) library=yes ;;
         --no-steam-library) library=no ;;
+        --autostart) autostart=yes ;;
         *) echo "Unknown option: $a"; exit 2 ;;
     esac
 done
@@ -127,8 +130,17 @@ say "Service (started from the dashboard entry; runs outside Steam)"
 mkdir -p "$unit_dir"
 sed "s|@BINARY@|$bin|" "$repo/packaging/frame/$unit" > "$unit_dir/$unit"
 systemctl --user daemon-reload
-# start with SteamVR from now on (like the perf overlay), and now if SteamVR is running
-systemctl --user enable "$unit" 2>/dev/null
+# start with SteamVR only if asked to (--autostart) or it did before (an update keeps it); now,
+# if SteamVR is running
+if [[ $autostart == yes ]]; then
+    systemctl --user enable "$unit" 2>/dev/null
+fi
+if systemctl --user is-enabled --quiet "$unit" 2>/dev/null; then
+    starts="It starts by itself whenever SteamVR starts and shows its menu in front of you."
+else
+    starts="Open it from the SteamVR dashboard: press + and pick \"Frame Display\". To have it
+    start with SteamVR, turn on Settings → Start with SteamVR in its menu."
+fi
 if $was_running || systemctl --user is-active --quiet steamvr.service; then
     systemctl --user start "$unit"
 fi
@@ -136,7 +148,7 @@ fi
 cat <<EOF
 
 Frame Display is installed.
-  * It starts by itself whenever SteamVR starts and shows its menu in front of you.
+  * $starts
   * On the Mac: install Frame Display from the .dmg, run it (menu bar) and tick "Open at Login".
   * Lost the menu? SteamVR dashboard, press +, pick "Frame Display": it comes to you. The ×
     next to Connect in the menu closes the app.

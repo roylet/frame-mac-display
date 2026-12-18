@@ -66,11 +66,12 @@ a script from the internet, download `Frame-Display-…-steam-frame-installer.sh
 restarts by itself (tap **Connect** again afterwards). Update the Mac app from the same release
 too. Running the one-line command again also updates.
 
-**There's nothing to launch:** Frame Display starts by itself whenever SteamVR starts and shows
-its menu. On the Mac, tick **Open at Login** in the menu so its side is always there too. To
-close Frame Display, tap the × next to Connect in its menu. To open it again, or to bring its
-menu in front of you while it runs, open the SteamVR dashboard, click **+**, then **Frame
-Display**. It comes back by itself the next time SteamVR starts.
+**Opening it:** open the SteamVR dashboard, click **+**, then **Frame Display**: it starts and
+shows its menu (while it runs, the same brings its menu in front of you). To have it start by
+itself whenever SteamVR starts, turn on **Settings → Start with SteamVR** (off for a new
+install; the installer's `--autostart` turns it on too, and updates keep the setting). On the
+Mac, tick **Open at Login** in the menu so its side is always there too. To close Frame Display,
+tap the × next to Connect in its menu.
 
 - **Steam library entry later:** run the command again with `--steam-library` at the end.
 - **Uninstall:** run the command with `--uninstall` at the end (`--uninstall --purge` also
@@ -98,9 +99,10 @@ Ethernet and keep the headset on 5 or 6 GHz Wi-Fi.
 
 **The menu in VR** opens in front of you when the app starts; once you connect, it moves to
 where you left it in that session. Drag its header (the grip dots)
-to move it; the × next to Connect turns the app off (start it again from the dashboard's + menu,
-or it starts with SteamVR next time). It opens while you point at it and folds down to one line
-when you point away; folded, it shows the headset's battery (+ while charging). Lost it? Dashboard → **+** → **Frame Display** brings it in front of you.
+to move it; the × next to Connect turns the app off (start it again from the dashboard's + menu).
+It opens while you point at it and folds down to one line
+when you point away, and fades while the laser is elsewhere (**Settings → Menus** keeps it
+solid); folded, it shows the headset's battery (+ while charging). Lost it? Dashboard → **+** → **Frame Display** brings it in front of you.
 Everything is done with the laser: the controller buttons on their own (pointing at nothing)
 don't reach the app.
 - **Computer:** the Macs found on your network.
@@ -125,6 +127,9 @@ don't reach the app.
     session moves to it by itself (SteamVR's tracker log says which space the new one
     replaced). If the screens aren't where you want them, arrange them once.
   - After you disconnect by hand, entering a space only picks its session: tap **Connect**.
+- **Full immersion:** switches it on and off. While it's on, its panel hangs under the menu with
+  the looks (drawn ones, built-in photos, and photos to download, by tab), **+ Zone**,
+  **Manage** and **Exit**, and **Peek zones** for their settings.
 - **Bring to me:** every screen comes back in front of you, if any got lost.
 - **Move all:** hold it and drag: the screens, peek zones and the menu move together, like the
   move-all button under a screen.
@@ -133,17 +138,23 @@ don't reach the app.
   removing a screen re-arranges them; moving one yourself switches back to arranging by hand.
 - **Settings:**
   - *Mac:* show the Mac's own display, the number of virtual displays, resolution and quality.
-  - *Headset:* control bars fading or always shown, theme, starting with SteamVR, and **Off
+  - *Headset:* control bars fading or always shown, menus fading (on by default) or always
+    shown, theme, starting with SteamVR (off by default), **Play areas** (below), and **Off
     when taken off** (on by default): take the headset off for 10 seconds and it disconnects,
     so the virtual displays go away, their windows move back to the Mac's screens, and the
     Mac's own screens come back on. Put it back on and it reconnects to the same Mac and
     session. A quick lift of under 10 seconds changes nothing.
   - *App:* the version, and **Update to …** when a new release is out.
+- **Play areas** (Settings): SteamVR keeps more than one play area on this Frame, but Steam has no
+  way to remove one. This page lists them (by their session's play space, or when they were set
+  up, with their size) and × removes one after asking. Not the one you're in. It backs up
+  SteamVR's file first, and **Put back the last one removed** undoes it (the session starred
+  there gets its star back too). SteamVR takes up to a minute to let go of a removed one.
 - **Theme:** *Auto* follows the Mac's light or dark mode while connected, otherwise the
   headset's own preference, otherwise the time of day (dark from 7 pm to 7 am). Or pick
   *Light* or *Dark*.
 
-**Peek zones** (menu → **Peek zones**): see your real keyboard and mouse without taking the
+**Peek zones** (Full immersion panel → **Peek zones**): see your real keyboard and mouse without taking the
 headset off. Add a zone and place it over your keyboard (or mouse). Point the laser at a zone to
 work on it: four curved handles appear at its corners and a × below it.
 - **Move it:** hold the trigger on the zone and it moves and turns with your hand, like holding a

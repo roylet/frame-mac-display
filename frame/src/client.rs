@@ -1829,7 +1829,16 @@ fn show(
     let mut peek_page = false;
     // the immersion page's tab of looks (None: the current look's)
     let mut look_tab: Option<usize> = None;
-    let mut immersion_page = false;
+    // the play areas page (in settings): SteamVR's play areas, read again every few seconds
+    // while it's open; the one asked about before removing it; what removing did; the stars
+    // removing the last one took (put back with it)
+    let area_files = crate::play_areas::Files::home();
+    let mut areas_page = false;
+    let mut areas: Vec<crate::play_areas::Area> = Vec::new();
+    let mut areas_read = Instant::now();
+    let mut confirm_area: Option<u64> = None;
+    let mut area_note: Option<String> = None;
+    let mut area_stars: Vec<(String, layout::SpaceLink)> = Vec::new();
     // Manage zones: frames and controls on the zones (otherwise they're out of the way)
     let mut managing = false;
     // the immersion panel, under the menu while Full immersion is on
@@ -2778,23 +2787,92 @@ fn show(
                     }
                     MenuEvent::Tap(Hit::Header) => {}
                     MenuEvent::Tap(Hit::Settings) => settings_page = true,
-                    // the peek zones page is under the immersion page: back goes there
-                    MenuEvent::Tap(Hit::Back) if peek_page => {
-                        peek_page = false;
-                        immersion_page = true;
+                    // the play areas page is under settings: back goes there
+                    MenuEvent::Tap(Hit::Back) if areas_page => {
+                        areas_page = false;
+                        confirm_area = None;
+                        settings_page = true;
                     }
                     MenuEvent::Tap(Hit::Back) => {
                         sessions_page = false;
                         settings_page = false;
                         presets_page = false;
                         peek_page = false;
-                        immersion_page = false;
                     }
-                    MenuEvent::Tap(Hit::ImmersionPage) => {
-                        (settings_page, presets_page, peek_page) = (false, false, false);
-                        immersion_page = true;
-                        look_tab = None;
+                    MenuEvent::Tap(Hit::AreasPage) => {
+                        settings_page = false;
+                        areas_page = true;
+                        area_note = None;
+                        areas = area_files.as_ref().map(|f| f.list()).unwrap_or_default();
+                        areas_read = Instant::now();
                         menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
+                    }
+                    MenuEvent::Tap(Hit::ForgetArea(id)) => confirm_area = Some(id),
+                    MenuEvent::Tap(Hit::KeepArea) => confirm_area = None,
+                    MenuEvent::Tap(Hit::ConfirmForget(id)) => {
+                        confirm_area = None;
+                        let here = layouts.here.as_ref().map(|h| h.id);
+                        let done = match &area_files {
+                            _ if here == Some(id) => {
+                                Err(anyhow::anyhow!("you're in it: go to another one first"))
+                            }
+                            Some(f) => f.forget(id),
+                            None => Err(anyhow::anyhow!("no home folder")),
+                        };
+                        match done {
+                            Ok(()) => {
+                                info!("play area {id} removed (backed up first)");
+                                // the session starred in it loses its star (kept, to put back)
+                                area_stars.clear();
+                                while let Some(i) = layouts.starred_in(id) {
+                                    if let Some(l) = layouts.sessions[i].space.clone() {
+                                        area_stars.push((layouts.sessions[i].name.clone(), l));
+                                    }
+                                    layouts.unstar(i);
+                                }
+                                dirty_since.get_or_insert(Instant::now());
+                                area_note = Some(
+                                    "Removed. SteamVR takes up to a minute to let go of it."
+                                        .into(),
+                                );
+                            }
+                            Err(e) => {
+                                warn!("removing play area {id}: {e:#}");
+                                area_note = Some(format!("Couldn't remove it: {e}."));
+                            }
+                        }
+                        areas = area_files.as_ref().map(|f| f.list()).unwrap_or_default();
+                        areas_read = Instant::now();
+                    }
+                    MenuEvent::Tap(Hit::PutBackArea) => {
+                        match area_files.as_ref().map(|f| f.put_back()) {
+                            Some(Ok(id)) => {
+                                info!("play area {id} put back");
+                                for (name, link) in area_stars.drain(..) {
+                                    if let Some(i) =
+                                        layouts.sessions.iter().position(|s| s.name == name)
+                                        && layouts.sessions[i].space.is_none()
+                                        && layouts.starred_in(id).is_none()
+                                    {
+                                        layouts.sessions[i].space = Some(link);
+                                    }
+                                }
+                                dirty_since.get_or_insert(Instant::now());
+                                area_note = Some(
+                                    "Put back. If SteamVR has dropped its map of the room by \
+                                     now, it asks you to set the play area up again."
+                                        .into(),
+                                );
+                            }
+                            Some(Err(e)) => area_note = Some(format!("Couldn't put it back: {e}.")),
+                            None => {}
+                        }
+                        areas = area_files.as_ref().map(|f| f.list()).unwrap_or_default();
+                        areas_read = Instant::now();
+                    }
+                    MenuEvent::Tap(Hit::MenuFade) => {
+                        layouts.menu_fade = !layouts.menu_fade;
+                        dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::Look(i)) => {
                         layouts.look = i;
@@ -2807,25 +2885,10 @@ fn show(
                         dirty_since.get_or_insert(Instant::now());
                     }
                     MenuEvent::Tap(Hit::LookTab(t)) => look_tab = Some(t),
-                    MenuEvent::Tap(Hit::LookPrev | Hit::LookNext) => {
-                        // through the current look's tab
-                        use crate::immersion::{look_count, look_tab as tab_of, tab_looks};
-                        let cur = layouts.look.min(look_count() - 1);
-                        let looks = tab_looks(tab_of(cur));
-                        let n = looks.len();
-                        let at = looks.iter().position(|&l| l == cur).unwrap_or(0);
-                        let next = if matches!(ev, MenuEvent::Tap(Hit::LookNext)) {
-                            (at + 1) % n
-                        } else {
-                            (at + n - 1) % n
-                        };
-                        layouts.look = looks[next];
-                        info!("immersion look: {}", crate::immersion::look_name(layouts.look));
-                        dirty_since.get_or_insert(Instant::now());
-                    }
                     MenuEvent::Tap(Hit::PeekPage) => {
                         peek_page = true;
-                        immersion_page = false;
+                        (sessions_page, settings_page, presets_page) = (false, false, false);
+                        (areas_page, confirm_area) = (false, None);
                         menu_focus = Instant::now() + Duration::from_secs(2); // unfold it
                     }
                     // (part of the session: connect first)
@@ -2834,6 +2897,7 @@ fn show(
                     MenuEvent::Tap(Hit::ImmersionToggle) => {
                         layouts.immersion = !layouts.immersion;
                         if layouts.immersion {
+                            look_tab = None; // the panel opens on the look's own tab
                             immersion_failed = None; // try again
                             outing.immerse(); // also out of the play space
                         }
@@ -3293,6 +3357,10 @@ fn show(
                 bat = battery();
             }
             marks.push(("theme+battery", Instant::now()));
+            if areas_page && areas_read.elapsed() > Duration::from_secs(3) {
+                areas = area_files.as_ref().map(|f| f.list()).unwrap_or_default();
+                areas_read = Instant::now();
+            }
             let update_state = updater.state();
             let view = View {
                 peek_page,
@@ -3303,7 +3371,6 @@ fn show(
                 update_ready: matches!(update_state, crate::update::State::Available(_)),
                 off_when_removed: layouts.off_when_removed,
                 zone_windows: false,
-                immersion_page,
                 managing,
                 immersion: layouts.immersion,
                 look: layouts.look,
@@ -3372,6 +3439,32 @@ fn show(
                     .and_then(|p| layout::Preset::ALL.iter().position(|q| *q == p)),
                 mac: mac_settings.clone(),
                 bars_pinned: layouts.bars_pinned,
+                menu_fade: layouts.menu_fade,
+                areas_page,
+                areas: areas
+                    .iter()
+                    .map(|a| {
+                        let star = layouts.starred_in(a.id).map(|i| &layouts.sessions[i]);
+                        let n = star.and_then(|s| s.space.as_ref()).map(|l| l.n);
+                        crate::menu::AreaRow {
+                            id: a.id,
+                            name: match n {
+                                Some(n) => format!("Play space {n}"),
+                                None => format!("Set up {}", a.when()),
+                            },
+                            detail: match star {
+                                Some(s) => format!("“{}” · {}", s.name, a.size_text()),
+                                None => format!("{} · no session", a.size_text()),
+                            },
+                            session: star.map(|s| s.name.clone()),
+                            here: layouts.here.as_ref().is_some_and(|h| h.id == a.id),
+                        }
+                    })
+                    .collect(),
+                confirm_area,
+                area_removed: areas_page
+                    && area_files.as_ref().and_then(|f| f.removed()).is_some(),
+                area_note: area_note.clone(),
                 autostart,
                 dark: crate::art::dark(),
                 headset_only,
@@ -3398,6 +3491,12 @@ fn show(
                 || screens
                     .iter()
                     .any(|s| s.drag.is_some() || s.group_device.is_some());
+            let on_menu = vr.is_hover_target(menu.overlay)
+                || panel.as_ref().is_some_and(|p| vr.is_hover_target(p.overlay));
+            menu.fade(&vr, layouts.menu_fade, on_menu, frame_dt);
+            if let Some(p) = panel.as_mut() {
+                p.fade(&vr, layouts.menu_fade, on_menu, frame_dt);
+            }
             let on_ours = vr.is_hover_target(menu.overlay)
                 || panel.as_ref().is_some_and(|p| vr.is_hover_target(p.overlay))
                 || vr.is_hover_target(stash)

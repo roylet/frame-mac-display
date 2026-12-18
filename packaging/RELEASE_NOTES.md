@@ -7,7 +7,8 @@ placed anywhere in your room.
   `xattr -dr com.apple.quarantine "/Applications/Frame Display.app"` once.
 - `Frame-Display-…-steam-frame-installer.sh`: the headset app. Download it on the Frame, then
   in a terminal run `bash ~/Downloads/Frame-Display-v*-steam-frame-installer.sh`. It can add
-  Frame Display to your Steam library too. It starts with SteamVR from then on.
+  Frame Display to your Steam library too. Open it from the SteamVR dashboard's **+** menu; to
+  have it start with SteamVR, turn on Settings → Start with SteamVR in its menu.
 - `frame-display-…-steam-frame.tar.gz`: the same headset files, to unpack by hand.
 
 Install both from the same release. See the README for setup and the controls.

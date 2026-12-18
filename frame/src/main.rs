@@ -31,6 +31,8 @@ mod space;
 #[cfg(target_os = "linux")]
 mod steam_window;
 #[cfg(target_os = "linux")]
+mod play_areas;
+#[cfg(target_os = "linux")]
 mod update;
 #[cfg(target_os = "linux")]
 mod v4l2;

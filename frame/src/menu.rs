@@ -18,6 +18,11 @@ use crate::openvr::{OverlayHandle, Vr, sys};
 
 pub const MENU_W_PX: u32 = 640;
 pub const MENU_W_M: f32 = 0.30;
+/// Menus fading (the setting): how faded, how long the fade takes, and how long they stay
+/// solid after the laser leaves them (or after they appear).
+const MENU_FADED: f32 = 0.25;
+const MENU_FADE_S: f32 = 0.3;
+const MENU_LINGER: Duration = Duration::from_millis(2000);
 const PAD: f32 = 22.0;
 const ROW_H: f32 = 58.0;
 const ROW_GAP: f32 = 10.0;
@@ -178,6 +183,20 @@ impl Typing {
     }
 }
 
+/// A play area SteamVR keeps, as the play areas page shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AreaRow {
+    pub id: u64,
+    /// "Play space 2" (a session is starred in it) or "Set up 18 Dec 10:58".
+    pub name: String,
+    /// "“Room” · 2.4 × 3.1 m".
+    pub detail: String,
+    /// The session starred in it.
+    pub session: Option<String>,
+    /// You're in it (it can't be removed).
+    pub here: bool,
+}
+
 /// What the menu shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -236,14 +255,12 @@ pub struct View {
     pub zones: usize,
     /// Zones are camera windows (else Room View peeks).
     pub zone_windows: bool,
-    /// The immersion page; Full immersion on; its look (see `immersion::look_name`); why it
-    /// can't be shown.
-    pub immersion_page: bool,
+    /// Full immersion on; its look (see `immersion::look_name`); why it can't be shown.
     /// Manage zones is on.
     pub managing: bool,
     pub immersion: bool,
     pub look: usize,
-    /// The immersion page's tab of looks (`immersion::tab_name`); what's happening with the
+    /// The immersion panel's tab of looks (`immersion::tab_name`); what's happening with the
     /// look being loaded (a download's progress…).
     pub look_tab: usize,
     pub immersion_status: Option<String>,
@@ -256,6 +273,15 @@ pub struct View {
     pub update_ready: bool,
     /// Disconnect while the headset is off.
     pub off_when_removed: bool,
+    /// Menus fade while the laser isn't on them.
+    pub menu_fade: bool,
+    /// The play areas page: SteamVR's play areas; the one asked about before removing it;
+    /// whether the last one removed can be put back; what removing one did.
+    pub areas_page: bool,
+    pub areas: Vec<AreaRow>,
+    pub confirm_area: Option<u64>,
+    pub area_removed: bool,
+    pub area_note: Option<String>,
 }
 
 /// Something on the panel that can be tapped.
@@ -313,21 +339,25 @@ pub enum Hit {
     /// Open the peek zones page; switch them on/off; add one; bring them all in front of you.
     PeekPage,
     PeekToggle,
-    /// Full immersion: its page; on/off (also in the folded header); pick a look; the panel's
-    /// previous / next look.
-    ImmersionPage,
+    /// Full immersion on/off (also in the folded header); pick a look; a tab of looks (the
+    /// looks are in the immersion panel).
     ImmersionToggle,
     Look(usize),
-    /// A tab of looks on the immersion page.
     LookTab(usize),
-    LookPrev,
-    LookNext,
     AddZone,
     ZonesToMe,
     /// Manage zones on/off: zones show their frames and controls only then.
     ManageZones,
     /// The version row: install the newer release, or check again.
     Update,
+    /// Menus fade, or are always solid.
+    MenuFade,
+    /// The play areas page; remove one (asks first); the answers; put back the last removed.
+    AreasPage,
+    ForgetArea(u64),
+    ConfirmForget(u64),
+    KeepArea,
+    PutBackArea,
     /// Disconnect while the headset is off, or not.
     RemovedToggle,
 }
@@ -449,8 +479,12 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         if let Some(t) = tip {
             tips.push(t);
         }
-    } else if !v.collapsed && v.immersion_page {
-        immersion_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed
+        && let Some(a) = v.confirm_area.and_then(|id| v.areas.iter().find(|a| a.id == id))
+    {
+        forget_area_page(text, a, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    } else if !v.collapsed && v.areas_page {
+        areas_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
     } else if !v.collapsed && v.peek_page {
         peek_page(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
     } else if !v.collapsed && v.presets {
@@ -545,25 +579,22 @@ pub fn render(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         labels.push((inner.1 - 56.0 - cw, y + 37.0, cur.into(), 20.0, GREY));
         labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
         y += ROW_H + ROW_GAP;
-        // immersion
-        chips.push((
-            inner.0,
-            y,
-            inner.1,
-            y + ROW_H,
-            14.0,
-            if v.immersion { MINT } else { WHITE },
-        ));
-        hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::ImmersionPage));
-        labels.push((inner.0 + 20.0, y + 39.0, "Immersion".into(), 26.0, INK));
-        let cur = if v.immersion {
-            crate::immersion::look_name(v.look)
-        } else {
-            "Off"
+        // Full immersion on/off (part of the session: connect first); its looks and peek
+        // zones are in its panel
+        let (cur, fill, live) = match &v.conn {
+            Conn::Connected(_) if v.immersion => ("On", MINT, true),
+            Conn::Connected(_) => ("Off", WHITE, true),
+            Conn::Idle => ("Connect first", WHITE, false),
+            _ => ("…", WHITE, false),
         };
-        let cw = text.width(cur, 20.0);
-        labels.push((inner.1 - 56.0 - cw, y + 37.0, cur.into(), 20.0, GREY));
-        labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
+        chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, fill));
+        if live {
+            hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::ImmersionToggle));
+        }
+        labels.push((inner.0 + 20.0, y + 39.0, "Full immersion".into(), 26.0, INK));
+        let cw = text.width(cur, 22.0);
+        let col = if live { INK } else { GREY };
+        labels.push((inner.1 - 20.0 - cw, y + 37.0, cur.into(), 22.0, col));
         y += ROW_H + ROW_GAP;
         // settings
         chips.push((
@@ -955,6 +986,107 @@ fn button(
 }
 
 /// Deleting a session that belongs to a play space: say so first.
+/// SteamVR's play areas, to remove the ones you don't use (Steam has no button for it).
+fn areas_page(
+    text: &Text,
+    v: &View,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    labels.push((inner.0 + 6.0, *y + 22.0, "PLAY AREAS".into(), 20.0, GREY));
+    *y += 36.0;
+    let max = inner.1 - inner.0 - 12.0;
+    let (b, h) = (ROW_H, 74.0);
+    if v.areas.is_empty() {
+        labels.push((inner.0 + 6.0, *y + 24.0, "SteamVR has none set up.".into(), 22.0, GREY));
+        *y += 40.0;
+    }
+    for a in &v.areas {
+        // [ name / size … ][ × ] (not the one you're in, nor the last one)
+        let removable = !a.here && v.areas.len() > 1;
+        let x1 = if removable { inner.1 - b - ROW_GAP } else { inner.1 };
+        chips.push((inner.0, *y, x1, *y + h, 14.0, if a.here { GOLD } else { WHITE }));
+        let room = x1 - inner.0 - 36.0;
+        labels.push((inner.0 + 18.0, *y + 32.0, text.fit(&a.name, 24.0, room), 24.0, INK));
+        let detail = if a.here {
+            format!("{} · you're in it", a.detail)
+        } else {
+            a.detail.clone()
+        };
+        labels.push((inner.0 + 18.0, *y + 60.0, text.fit(&detail, 18.0, room), 18.0, GREY));
+        if removable {
+            let r = (inner.1 - b, *y + (h - b) / 2.0, inner.1, *y + (h + b) / 2.0);
+            button(text, (r, "×", 30.0, PINK, Hit::ForgetArea(a.id)), chips, hits, labels);
+        }
+        *y += h + ROW_GAP;
+    }
+    if let Some(note) = &v.area_note {
+        for line in wrap(text, note, 20.0, max) {
+            labels.push((inner.0 + 6.0, *y + 20.0, line, 20.0, INK));
+            *y += 28.0;
+        }
+        *y += 6.0;
+    }
+    if v.area_removed {
+        let r = (inner.0, *y, inner.1, *y + ROW_H);
+        button(text, (r, "Put back the last one removed", 24.0, SKY, Hit::PutBackArea), chips, hits, labels);
+        *y += ROW_H + ROW_GAP;
+    }
+    let about = "Steam has no button to remove play areas. The one you're in can't be removed.";
+    for line in wrap(text, about, 19.0, max) {
+        labels.push((inner.0 + 6.0, *y + 20.0, line, 19.0, GREY));
+        *y += 26.0;
+    }
+    *y += 12.0;
+    let bh = 64.0;
+    let r = (inner.0, *y, inner.1, *y + bh);
+    button(text, (r, "Back", 28.0, LAVENDER, Hit::Back), chips, hits, labels);
+    *y += bh + 6.0;
+}
+
+/// Asks before removing a play area.
+fn forget_area_page(
+    text: &Text,
+    a: &AreaRow,
+    inner: (f32, f32),
+    y: &mut f32,
+    chips: &mut Vec<Chip>,
+    hits: &mut Vec<(Rect, Hit)>,
+    labels: &mut Vec<Label>,
+) {
+    labels.push((inner.0 + 6.0, *y + 22.0, "REMOVE PLAY AREA".into(), 20.0, GREY));
+    *y += 40.0;
+    let max = inner.1 - inner.0 - 12.0;
+    let q = text.fit(&a.name, 30.0, max - text.width("Remove ?", 30.0));
+    labels.push((inner.0 + 6.0, *y + 30.0, format!("Remove {q}?"), 30.0, INK));
+    *y += 52.0;
+    let star = a.session.as_ref().map_or(String::new(), |s| {
+        format!("“{s}” loses its star: it won't open there by itself any more. ")
+    });
+    let warning = format!(
+        "SteamVR forgets its boundary and its map of the room ({}). {star}You can put it \
+         back from the play areas page until you remove another one.",
+        a.detail
+    );
+    for line in wrap(text, &warning, 22.0, max) {
+        labels.push((inner.0 + 6.0, *y + 22.0, line, 22.0, INK));
+        *y += 32.0;
+    }
+    *y += 16.0;
+    let (bh, mid) = (74.0, (inner.0 + inner.1) / 2.0);
+    for (x0, x1, word, fill, hit) in [
+        (inner.0, mid - 6.0, "Keep it", LAVENDER, Hit::KeepArea),
+        (mid + 6.0, inner.1, "Remove", CORAL, Hit::ConfirmForget(a.id)),
+    ] {
+        let b = ((x0, *y, x1, *y + bh), word, 30.0, fill, hit);
+        button(text, b, chips, hits, labels);
+    }
+    *y += bh + 6.0;
+}
+
 fn delete_page(
     text: &Text,
     s: &SessionRow,
@@ -1248,7 +1380,7 @@ fn peek_page(
 }
 
 /// The immersion page: Full immersion on/off, and its look.
-fn immersion_page(
+fn looks_section(
     text: &Text,
     v: &View,
     inner: (f32, f32),
@@ -1257,46 +1389,6 @@ fn immersion_page(
     hits: &mut Vec<(Rect, Hit)>,
     labels: &mut Vec<Label>,
 ) {
-    labels.push((inner.0 + 6.0, *y + 22.0, "IMMERSION".into(), 20.0, GREY));
-    *y += 36.0;
-    // immersion is part of a session: connect first
-    let (name, s, fill, hit) = match &v.conn {
-        Conn::Connected(_) => (
-            "Full immersion",
-            if v.immersion { "On" } else { "Off" },
-            if v.immersion { MINT } else { WHITE },
-            Some(Hit::ImmersionToggle),
-        ),
-        Conn::Idle => ("Connect to immerse", "", SKY, Some(Hit::Main)),
-        _ => ("Connecting…", "", WHITE, None),
-    };
-    chips.push((inner.0, *y, inner.1, *y + ROW_H, 14.0, fill));
-    if let Some(h) = hit {
-        hits.push(((inner.0, *y, inner.1, *y + ROW_H), h));
-    }
-    labels.push((inner.0 + 20.0, *y + 38.0, name.into(), 24.0, INK));
-    let w = text.width(s, 22.0);
-    labels.push((inner.1 - 20.0 - w, *y + 37.0, s.into(), 22.0, INK));
-    *y += ROW_H + ROW_GAP;
-    // peek zones: the windows to your desk
-    chips.push((inner.0, *y, inner.1, *y + ROW_H, 14.0, WHITE));
-    hits.push(((inner.0, *y, inner.1, *y + ROW_H), Hit::PeekPage));
-    labels.push((inner.0 + 20.0, *y + 38.0, "Peek zones".into(), 24.0, INK));
-    let cur = if !v.peek {
-        "Off".to_string()
-    } else {
-        match v.zones {
-            0 => "None yet".into(),
-            1 => "1 zone".into(),
-            n => format!("{n} zones"),
-        }
-    };
-    let cw = text.width(&cur, 20.0);
-    labels.push((inner.1 - 56.0 - cw, *y + 37.0, cur, 20.0, GREY));
-    labels.push((inner.1 - 44.0, *y + 39.0, "›".into(), 30.0, INK));
-    *y += ROW_H + ROW_GAP + 10.0;
-    labels.push((inner.0 + 6.0, *y + 22.0, "LOOK".into(), 20.0, GREY));
-    *y += 36.0;
     // tabs: the drawn looks, the built-in photos, then the downloadable ones by kind
     use crate::immersion::{download_mb, look_name, tab_count, tab_looks, tab_name};
     let (per_row, tab_h, gap) = (3usize, 46.0, 8.0);
@@ -1360,39 +1452,9 @@ fn immersion_page(
         ));
         *y += 30.0;
     }
-    let mut note = |s: &str, col: [f32; 3]| {
-        labels.push((
-            inner.0 + 6.0,
-            *y + 22.0,
-            text.fit(s, 19.0, inner.1 - inner.0 - 12.0),
-            19.0,
-            col,
-        ));
-        *y += 26.0;
-    };
-    note("Room View stays on, hidden except through", GREY);
-    note("your peek zones: your desk, hands, keyboard.", GREY);
-    if let Some(p) = &v.immersion_problem {
-        note(p, [200.0, 60.0, 70.0]);
-    } else if let Some(p) = &v.peek_problem {
-        note(&format!("Can't switch Room View: {p}"), [200.0, 60.0, 70.0]);
-    }
-    *y += 14.0;
-    let bh = 74.0;
-    chips.push((inner.0, *y, inner.1, *y + bh, 20.0, LAVENDER));
-    hits.push(((inner.0, *y, inner.1, *y + bh), Hit::Back));
-    let bw = text.width("Back", 32.0);
-    labels.push((
-        (inner.0 + inner.1) / 2.0 - bw / 2.0,
-        *y + 49.0,
-        "Back".into(),
-        32.0,
-        INK,
-    ));
-    *y += bh + 6.0;
 }
 
-/// The immersion panel, under the menu while Full immersion is on: the look, and peek zones.
+/// The immersion panel, under the menu while Full immersion is on: the looks, and peek zones.
 pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     let w = MENU_W_PX as f32;
     let shadow = 8.0;
@@ -1403,24 +1465,8 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
     let mut y = PAD;
     labels.push((inner.0 + 6.0, y + 22.0, "FULL IMMERSION".into(), 20.0, GREY));
     y += 36.0;
-    // ‹ look ›
-    let bw = ROW_H + 10.0;
-    chips.push((inner.0, y, inner.0 + bw, y + ROW_H, 14.0, WHITE));
-    hits.push(((inner.0, y, inner.0 + bw, y + ROW_H), Hit::LookPrev));
-    labels.push((inner.0 + bw / 2.0 - 8.0, y + 41.0, "‹".into(), 34.0, INK));
-    chips.push((inner.1 - bw, y, inner.1, y + ROW_H, 14.0, WHITE));
-    hits.push(((inner.1 - bw, y, inner.1, y + ROW_H), Hit::LookNext));
-    labels.push((inner.1 - bw / 2.0 - 8.0, y + 41.0, "›".into(), 34.0, INK));
-    chips.push((inner.0 + bw + 10.0, y, inner.1 - bw - 10.0, y + ROW_H, 14.0, SKY));
-    hits.push(((inner.0 + bw + 10.0, y, inner.1 - bw - 10.0, y + ROW_H), Hit::ImmersionPage));
-    let name = text.fit(
-        crate::immersion::look_name(v.look),
-        26.0,
-        inner.1 - inner.0 - 2.0 * bw - 40.0,
-    );
-    let nw = text.width(&name, 26.0);
-    labels.push(((inner.0 + inner.1) / 2.0 - nw / 2.0, y + 39.0, name, 26.0, INK));
-    y += ROW_H + ROW_GAP;
+    looks_section(text, v, inner, &mut y, &mut chips, &mut hits, &mut labels);
+    y += 4.0;
     // zones
     let third = (inner.1 - inner.0 - 20.0) / 3.0;
     let buttons: [(&str, Hit, [f32; 3]); 3] = [
@@ -1435,25 +1481,21 @@ pub fn render_panel(text: &Text, v: &View) -> (Vec<u8>, u32, Vec<(Rect, Hit)>) {
         let tw = text.width(s, 22.0);
         labels.push((x0 + third / 2.0 - tw / 2.0, y + 37.0, s.into(), 22.0, INK));
     }
-    y += ROW_H + 4.0;
-    let zones = match v.zones {
-        _ if !v.peek => "Peek zones are off: no windows to your desk.".to_string(),
-        0 => "No peek zones yet: add one over your desk.".to_string(),
-        1 => "1 peek zone: a window to your desk.".to_string(),
-        n => format!("{n} peek zones: windows to your desk."),
+    y += ROW_H + ROW_GAP;
+    // peek zones: their page (in the menu)
+    chips.push((inner.0, y, inner.1, y + ROW_H, 14.0, WHITE));
+    hits.push(((inner.0, y, inner.1, y + ROW_H), Hit::PeekPage));
+    labels.push((inner.0 + 20.0, y + 38.0, "Peek zones".into(), 24.0, INK));
+    let cur = match v.zones {
+        _ if !v.peek => "Off".to_string(),
+        0 => "None yet".into(),
+        1 => "1 zone".into(),
+        n => format!("{n} zones"),
     };
-    labels.push((inner.0 + 6.0, y + 24.0, text.fit(&zones, 19.0, inner.1 - inner.0 - 12.0), 19.0, GREY));
-    y += 30.0;
-    if let Some(st) = &v.immersion_status {
-        labels.push((
-            inner.0 + 6.0,
-            y + 24.0,
-            text.fit(st, 19.0, inner.1 - inner.0 - 12.0),
-            19.0,
-            if st.starts_with("Couldn't") { [200.0, 60.0, 70.0] } else { INK },
-        ));
-        y += 30.0;
-    }
+    let cw = text.width(&cur, 20.0);
+    labels.push((inner.1 - 56.0 - cw, y + 37.0, cur, 20.0, GREY));
+    labels.push((inner.1 - 44.0, y + 39.0, "›".into(), 30.0, INK));
+    y += ROW_H + 6.0;
     if let Some(p) = v.immersion_problem.as_ref().or(v.peek_problem.as_ref()) {
         labels.push((
             inner.0 + 6.0,
@@ -1602,6 +1644,16 @@ fn settings_page(
         v.bars_pinned,
         Hit::Bars,
     );
+    setting(
+        chips,
+        hits,
+        labels,
+        y,
+        "Menus",
+        if v.menu_fade { "Fade" } else { "Always shown" },
+        !v.menu_fade,
+        Hit::MenuFade,
+    );
     setting(chips, hits, labels, y, "Theme", &v.theme, false, Hit::Theme);
     let auto = v.autostart.map_or("?", onoff);
     setting(
@@ -1624,6 +1676,7 @@ fn settings_page(
         v.off_when_removed,
         Hit::RemovedToggle,
     );
+    setting(chips, hits, labels, y, "Play areas", "Manage ›", false, Hit::AreasPage);
     *y += 12.0;
     section(labels, y, "APP");
     setting(
@@ -1726,6 +1779,9 @@ pub struct Menu {
     hidden: bool,
     /// Move all is held.
     moving_all: bool,
+    /// Fading: how solid it is now, and until when it stays solid.
+    alpha: f32,
+    solid_until: Instant,
 }
 
 struct MenuDrag {
@@ -1765,6 +1821,8 @@ impl Menu {
             hover: None,
             hidden: false,
             moving_all: false,
+            alpha: 1.0,
+            solid_until: Instant::now() + MENU_LINGER,
         };
         m.place.width_m = MENU_W_M;
         vr.set_transform(overlay, &m.place.transform())?;
@@ -1790,6 +1848,8 @@ impl Menu {
             hover: None,
             hidden: false,
             moving_all: false,
+            alpha: 1.0,
+            solid_until: Instant::now() + MENU_LINGER,
         })
     }
 
@@ -1879,6 +1939,29 @@ impl Menu {
             } else if self.h_px > 0 {
                 let _ = vr.show(self.overlay);
             }
+            if !hidden {
+                // solid for a moment when it appears
+                self.solid_until = Instant::now() + MENU_LINGER;
+            }
+        }
+    }
+
+    /// Fade out while the laser is elsewhere (`pointed`: it's on this menu or its panel), unless
+    /// `fade` is off; solid again as soon as it's pointed at.
+    pub fn fade(&mut self, vr: &Vr, fade: bool, pointed: bool, dt: f32) {
+        if pointed || self.dragging() {
+            self.solid_until = Instant::now() + MENU_LINGER;
+        }
+        let solid = !fade || Instant::now() < self.solid_until;
+        let target = if solid { 1.0 } else { MENU_FADED };
+        if self.alpha != target {
+            let step = dt / MENU_FADE_S * (1.0 - MENU_FADED);
+            self.alpha = if self.alpha < target {
+                (self.alpha + step).min(target)
+            } else {
+                (self.alpha - step).max(target)
+            };
+            vr.set_alpha(self.overlay, self.alpha);
         }
     }
 
@@ -2102,7 +2185,6 @@ mod tests {
             peek: true,
             zones: 2,
             zone_windows: false,
-            immersion_page: false,
             managing: false,
             immersion: false,
             look: 0,
@@ -2114,6 +2196,27 @@ mod tests {
             update: "Update to v9.9.9".into(),
             update_ready: true,
             off_when_removed: true,
+            menu_fade: true,
+            areas_page: false,
+            areas: vec![
+                AreaRow {
+                    id: 11,
+                    name: "Play space 1".into(),
+                    detail: "“Office” · 2.0 × 2.3 m".into(),
+                    session: Some("Office".into()),
+                    here: true,
+                },
+                AreaRow {
+                    id: 22,
+                    name: "Set up 18 Dec 10:58".into(),
+                    detail: "0.2 × 0.2 m · no session".into(),
+                    session: None,
+                    here: false,
+                },
+            ],
+            confirm_area: None,
+            area_removed: false,
+            area_note: None,
         }
     }
 
@@ -2125,7 +2228,8 @@ mod tests {
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
         assert!(has(Hit::Header) && has(Hit::Main) && has(Hit::SessionsPage) && has(Hit::Recenter));
         assert!(has(Hit::Arrange) && has(Hit::MoveAll));
-        assert!(has(Hit::Close) && has(Hit::ImmersionPage) && !has(Hit::PeekPage));
+        assert!(has(Hit::Close) && has(Hit::ImmersionToggle) && !has(Hit::PeekPage));
+        assert!(!has(Hit::LookTab(0)), "the looks are in the immersion panel");
         assert!(has(Hit::Host("Studio".into())));
         let mut v = view();
         v.sessions_page = true;
@@ -2147,29 +2251,7 @@ mod tests {
             .iter()
             .find(|((x0, y0, x1, y1), _)| cx >= *x0 && cx <= *x1 && cy >= *y0 && cy <= *y1);
         assert_eq!(tapped.map(|h| &h.1), Some(&Hit::ImmersionToggle));
-        // the immersion page: every look
-        let mut v = view();
-        v.immersion_page = true;
-        let (_, _, hits) = render(&t, &v);
-        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(has(Hit::ImmersionToggle) && has(Hit::PeekPage) && has(Hit::Back));
-        // every tab, and every look of the one shown
-        assert!((0..crate::immersion::tab_count()).all(|t| has(Hit::LookTab(t))));
-        assert!(crate::immersion::tab_looks(0).iter().all(|&i| has(Hit::Look(i))));
-        let mut v = view();
-        v.immersion_page = true;
-        v.look_tab = 2;
-        v.immersion_status = Some("Downloading Lilienstein: 40% of 10 MB".into());
-        let (img, h, hits) = render(&t, &v);
-        if let Ok(path) = std::env::var("MENU_PPM") {
-            // (to look at it: the immersion page, Sunsets tab)
-            let mut ppm = format!("P6\n{MENU_W_PX} {h}\n255\n").into_bytes();
-            ppm.extend(img.chunks(4).flat_map(|p| [p[0], p[1], p[2]]));
-            std::fs::write(path, ppm).unwrap();
-        }
-        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(crate::immersion::tab_looks(2).iter().all(|&i| has(Hit::Look(i))));
-        // the panel under the menu
+        // the immersion panel under the menu: every tab, and every look of the one shown
         let mut v = view();
         v.immersion = true;
         v.look = 8;
@@ -2177,8 +2259,42 @@ mod tests {
         let (img, hp, hits) = render_panel(&t, &v);
         assert_eq!(img.len(), (MENU_W_PX * hp * 4) as usize);
         let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
-        assert!(has(Hit::LookPrev) && has(Hit::LookNext) && has(Hit::AddZone));
-        assert!(has(Hit::ManageZones) && has(Hit::ImmersionToggle) && has(Hit::ImmersionPage));
+        assert!(has(Hit::AddZone) && has(Hit::ManageZones) && has(Hit::ImmersionToggle));
+        assert!(has(Hit::PeekPage));
+        assert!((0..crate::immersion::tab_count()).all(|t| has(Hit::LookTab(t))));
+        assert!(crate::immersion::tab_looks(0).iter().all(|&i| has(Hit::Look(i))));
+        v.look_tab = 2;
+        v.immersion_status = Some("Downloading Lilienstein: 40% of 10 MB".into());
+        let (img, h, hits) = render_panel(&t, &v);
+        if let Ok(path) = std::env::var("MENU_PPM") {
+            // (to look at it: the panel, Sunsets tab)
+            let mut ppm = format!("P6\n{MENU_W_PX} {h}\n255\n").into_bytes();
+            ppm.extend(img.chunks(4).flat_map(|p| [p[0], p[1], p[2]]));
+            std::fs::write(format!("{path}.panel.ppm"), ppm).unwrap();
+        }
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(crate::immersion::tab_looks(2).iter().all(|&i| has(Hit::Look(i))));
+        // the play areas page: not the one you're in; put back once one is removed
+        let mut v = view();
+        v.areas_page = true;
+        let (_, _, hits) = render(&t, &v);
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(has(Hit::ForgetArea(22)) && !has(Hit::ForgetArea(11)) && has(Hit::Back));
+        assert!(!has(Hit::PutBackArea));
+        v.area_removed = true;
+        let (_, _, hits) = render(&t, &v);
+        assert!(hits.iter().any(|(_, h)| *h == Hit::PutBackArea));
+        // the last one stays
+        v.areas.remove(0);
+        let (_, _, hits) = render(&t, &v);
+        assert!(!hits.iter().any(|(_, h)| matches!(h, Hit::ForgetArea(_))));
+        // asked first
+        let mut v = view();
+        v.areas_page = true;
+        v.confirm_area = Some(22);
+        let (_, _, hits) = render(&t, &v);
+        let has = |want: Hit| hits.iter().any(|(_, h)| *h == want);
+        assert!(has(Hit::KeepArea) && has(Hit::ConfirmForget(22)) && !has(Hit::Back));
         // settings page
         let mut v = view();
         v.settings = true;
@@ -2189,6 +2305,8 @@ mod tests {
                 && has(Hit::VirtualPlus)
                 && has(Hit::Quality)
                 && has(Hit::Autostart)
+                && has(Hit::MenuFade)
+                && has(Hit::AreasPage)
                 && has(Hit::RemovedToggle)
                 && has(Hit::Update)
                 && has(Hit::Back)
@@ -2220,8 +2338,9 @@ mod tests {
             let mut v6 = view();
             v6.settings = true;
             let mut v7 = view();
-            v7.immersion_page = true;
-            v7.look = crate::immersion::FIRST_PHOTO + 2;
+            v7.areas_page = true;
+            v7.area_removed = true;
+            v7.area_note = Some("Removed. SteamVR takes up to a minute to let go of it.".into());
             let mut v8 = view();
             v8.sessions_page = true;
             v8.star_tip = Some(0);
@@ -2237,7 +2356,10 @@ mod tests {
             v12.in_space = false;
             v12.starred_here = None;
             v12.star_tip = Some(0);
-            for (k, vv) in [view(), v2, v8, view(), v3, v4, v5, v6, v7, v9, v10, v11, v12]
+            let mut v13 = view();
+            v13.areas_page = true;
+            v13.confirm_area = Some(11);
+            for (k, vv) in [view(), v2, v8, view(), v3, v4, v5, v6, v7, v9, v10, v11, v12, v13]
                 .iter()
                 .enumerate()
             {
