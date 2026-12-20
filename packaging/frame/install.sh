@@ -84,18 +84,20 @@ install -Dm755 "$src" "$bin.tmp" && mv "$bin.tmp" "$bin"
 helper="$data/bin/frame-display-camgrab"
 if [[ -x "$repo/frame-display-camgrab" ]]; then
     camgrab="$repo/frame-display-camgrab"
-elif command -v cc >/dev/null; then
+elif [[ -x "$repo/frame/camgrab/build.sh" ]] && command -v cc >/dev/null; then
     camgrab="$("$repo/frame/camgrab/build.sh" | tail -1)"
     camgrab="$repo/frame/camgrab/$camgrab"
 else
     camgrab=""
 fi
+# kept with the program: a release is unpacked to a temporary folder
+install -Dm755 "$repo/packaging/frame/camera-permission.sh" "$data/camera-permission.sh"
 if [[ -n $camgrab ]]; then
     if ! cmp -s "$camgrab" "$helper"; then
         install -Dm755 "$camgrab" "$helper.tmp" && mv "$helper.tmp" "$helper"
     fi
     if ! getcap "$helper" 2>/dev/null | grep -q cap_sys_ptrace; then
-        say "Window zones need the camera permission once: $repo/packaging/frame/camera-permission.sh"
+        say "Window zones need the camera permission once: $data/camera-permission.sh"
     fi
 fi
 

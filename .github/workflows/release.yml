@@ -61,11 +61,12 @@ jobs:
         run: sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
       - run: cargo test --release -p proto -p frame-display
       - run: cargo build --release -p frame-display
+      - run: frame/camgrab/build.sh
       - name: Package
         run: |
           d=frame-display-v$VERSION-steam-frame
           mkdir -p $d/packaging
-          cp target/release/frame-display $d/
+          cp target/release/frame-display target/camgrab/frame-display-camgrab $d/
           cp -r packaging/frame packaging/icon $d/packaging/
           cp README.md LICENSE $d/
           tar czf $d.tar.gz $d
