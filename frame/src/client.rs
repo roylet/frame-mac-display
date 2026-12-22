@@ -1929,6 +1929,8 @@ fn show(
     let mut orient_drag: Option<(u32, f32, f32)> = None;
     let mut orient_hid = false;
     let mut icon_shown = hidden;
+    // The screen you look at gets most of a slow link.
+    let mut focus = crate::eyes::Focus::new();
     // Where you left from: the space, and where the menu and the icon were.
     let mut left: Option<(u64, Placement, [f32; 3])> = None;
     let mut sessions_page = false;
@@ -2032,6 +2034,7 @@ fn show(
                         conn = Conn::Retrying(h, why);
                     }
                     NetEvent::Displays(list) => {
+                        focus.reset();
                         // Remember which virtual displays this session uses.
                         let mut slots: Vec<u32> = list
                             .iter()
@@ -2781,6 +2784,16 @@ fn show(
                         peeking = false;
                         away_since = None;
                     }
+                }
+            }
+            if !screens.is_empty() && !hidden && !screens_away && !orienting && focus.due() {
+                let places: Vec<_> = screens.iter().map(|s| (s.info.id, s.place)).collect();
+                if let Some(display) = focus.update(&vr, &places) {
+                    let _ = ctl.send(ClientMsg::Gaze {
+                        display,
+                        x: 0.5,
+                        y: 0.5,
+                    });
                 }
             }
             marks.push(("gaze", Instant::now()));

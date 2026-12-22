@@ -12,6 +12,8 @@
 // now, and it avoids aws-lc-rs's C build on the Frame.
 #![allow(deprecated)]
 
+pub mod pace;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,12 +26,27 @@ pub const ALPN: &[u8] = b"frame-display/1";
 /// Room for the datagram header inside a typical 1350-byte QUIC datagram.
 pub const VIDEO_PAYLOAD: usize = 1150;
 
+/// Room for a few large keyframes; `pace` keeps it far emptier than this.
+const SEND_BUFFER: usize = 4 << 20;
+
+/// The link's state, for `pace::Pacer`.
+pub fn link(conn: &quinn::Connection) -> pace::Link {
+    let p = conn.stats().path;
+    pace::Link {
+        queued: SEND_BUFFER.saturating_sub(conn.datagram_send_buffer_space()),
+        rtt: p.rtt,
+        min_rtt: p.min_rtt,
+        sent: p.sent_packets,
+        lost: p.lost_packets,
+    }
+}
+
 fn transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_millis(500)));
     t.max_idle_timeout(Some(Duration::from_secs(8).try_into().unwrap()));
     t.datagram_receive_buffer_size(Some(16 << 20));
-    t.datagram_send_buffer_size(4 << 20);
+    t.datagram_send_buffer_size(SEND_BUFFER);
     t
 }
 

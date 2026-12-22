@@ -503,6 +503,16 @@ pub fn looks_at(eye: [f32; 3], dir: [f32; 3], z: &Placement, margin: f32) -> boo
 /// Where a ray from `eye` along `dir` meets the zone's plane: distance, and the point's offset
 /// from the zone's centre (across, up), if it's in front and within 3 m.
 pub fn zone_hit(eye: [f32; 3], dir: [f32; 3], z: &Placement) -> Option<(f32, f32, f32)> {
+    plane_hit(eye, dir, z, 3.0)
+}
+
+/// The same for anything placed in the room, up to `max` metres away.
+pub fn plane_hit(
+    eye: [f32; 3],
+    dir: [f32; 3],
+    z: &Placement,
+    max: f32,
+) -> Option<(f32, f32, f32)> {
     let r = z.rotation();
     let col = |c: usize| [r[0][c], r[1][c], r[2][c]];
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -513,7 +523,7 @@ pub fn zone_hit(eye: [f32; 3], dir: [f32; 3], z: &Placement) -> Option<(f32, f32
     }
     let to = [0, 1, 2].map(|i| z.pos[i] - eye[i]);
     let t = dot(to, n) / denom;
-    if !(0.0..=3.0).contains(&t) {
+    if !(0.0..=max).contains(&t) {
         return None;
     }
     let hit = [0, 1, 2].map(|i| eye[i] + dir[i] * t - z.pos[i]);

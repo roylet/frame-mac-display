@@ -93,7 +93,9 @@ pub enum ClientMsg {
         bitrate_kbps: u32,
         max_fps: u32,
     },
-    /// Normalised (0..1) gaze point on a display, for foveated streaming.
+    /// The display you're looking at, sent when it changes: on a slow link it gets most of the
+    /// bandwidth. The headset app only says which display (x and y are always 0.5): where on it
+    /// you look stays on the headset.
     Gaze {
         display: DisplayId,
         x: f32,

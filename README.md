@@ -236,6 +236,11 @@ Mac (frame-display-mac)                          Steam Frame (frame-display)
 
 - **Video:** low-latency HEVC in unreliable QUIC datagrams. A lost frame is dropped and the
   headset asks for a keyframe; it never waits for a retransmit.
+- **Slow connections:** the Mac watches how much video is waiting to be sent, lowers the bitrate
+  and skips frames before they pile up, and raises it again when the link is clear. Meanwhile the
+  screen you look at (eye tracking, or head direction without it) gets most of the bandwidth and
+  the others drop to 15 fps. Only which screen you look at is sent to the Mac. On a good
+  connection every screen has full quality.
 - **Measured on the Frame (1080p HEVC):** hardware decode ~1.5 ms, zero-copy Vulkan NV12→RGBA
   ~0.7 ms, a steady 90 fps per overlay.
 

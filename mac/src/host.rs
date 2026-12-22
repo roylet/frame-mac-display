@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -407,6 +408,15 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
     net::send_msg(&mut tx, &HostMsg::Displays(infos)).await?;
 
     let payload = net::video_payload(&conn);
+    // The screen you're looking at (usize::MAX: not known).
+    let focus = Arc::new(AtomicUsize::new(usize::MAX));
+    let pacing = {
+        let conn = conn.clone();
+        let focus = focus.clone();
+        let encoders: Vec<_> = streams.iter().map(|s| s.encoder.clone()).collect();
+        let quality = s.bitrate_mbps * 1_000_000;
+        tokio::spawn(async move { pace(conn, encoders, quality, focus).await })
+    };
     let sender = {
         let conn = conn.clone();
         let app = app.clone();
@@ -472,9 +482,7 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
                         if let Some(s) = streams.get(display as usize) { s.encoder.request_keyframe() }
                     }
                     ClientMsg::Ping { t_us } => { let _ = net::send_msg(&mut tx, &HostMsg::Pong { t_us }).await; }
-                    ClientMsg::Quality { display, bitrate_kbps, .. } => {
-                        if let Some(s) = streams.get(display as usize) { s.encoder.set_bitrate(bitrate_kbps * 1000) }
-                    }
+                    ClientMsg::Gaze { display, .. } => focus.store(display as usize, Ordering::Relaxed),
                     ClientMsg::PointerMove { display, x, y } => if let Some(id) = cg(display) {
                         pointer.insert(display, (x, y));
                         injector.move_to(id, x, y);
@@ -557,6 +565,7 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
         }
     };
     sender.abort();
+    pacing.abort();
     drop(headset_only); // the Mac's screens come back
     app.set_status(|st| {
         st.headset_only = false;
@@ -566,6 +575,53 @@ async fn session(app: &Arc<App>, conn: quinn::Connection) -> Result<()> {
     drop(streams); // stop captures before removing the virtual displays
     drop(virtuals);
     result
+}
+
+/// Keep the video within what the link can take (`net::pace`), most of it for the screen you're
+/// looking at, and send pictures that were waiting for room.
+async fn pace(
+    conn: quinn::Connection,
+    encoders: Vec<Arc<Encoder>>,
+    quality: u32,
+    focus: Arc<AtomicUsize>,
+) {
+    let mut pacer = net::pace::Pacer::new(quality, encoders.len(), Instant::now());
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut looked = None;
+    let mut logged = (false, Instant::now());
+    loop {
+        tick.tick().await;
+        let link = net::link(&conn);
+        let now = Instant::now();
+        pacer.update(now, link);
+        let at = Some(focus.load(Ordering::Relaxed)).filter(|&f| f < encoders.len());
+        for (i, e) in encoders.iter().enumerate() {
+            e.set_share(pacer.share(i, at));
+            e.set_hold(pacer.hold(i, at, link.queued));
+            if at != looked && at == Some(i) && pacer.limited() {
+                e.looked_at();
+            }
+            e.tick();
+        }
+        looked = at;
+        let limited = pacer.limited();
+        if limited != logged.0 && now - logged.1 > Duration::from_secs(2)
+            || limited && now - logged.1 > Duration::from_secs(10)
+        {
+            info!(
+                "link: {} ({} Mbit/s for {} screens, round trip {} ms, best {} ms, {} of {} packets lost)",
+                if limited { "slow" } else { "full quality" },
+                pacer.total_bps() / 1_000_000,
+                encoders.len(),
+                link.rtt.as_millis(),
+                link.min_rtt.as_millis(),
+                link.lost,
+                link.sent
+            );
+            logged = (limited, now);
+        }
+    }
 }
 
 /// Whether the Mac is in dark mode right now (Auto included: the global

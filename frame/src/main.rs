@@ -13,6 +13,10 @@ mod client;
 #[cfg(target_os = "linux")]
 mod codec;
 #[cfg(target_os = "linux")]
+mod eye_server;
+#[cfg(target_os = "linux")]
+mod eyes;
+#[cfg(target_os = "linux")]
 mod gpu;
 #[cfg(target_os = "linux")]
 mod immersion;
@@ -61,13 +65,15 @@ fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         Some("headset") => away::probe(),
         #[cfg(target_os = "linux")]
+        Some("eyes") => eyes::probe(),
+        #[cfg(target_os = "linux")]
         Some("space") => space::probe(),
         #[cfg(target_os = "linux")]
         Some("steamwin") => steam_window::probe(),
         Some("launch") => launch(),
         _ => {
             eprintln!(
-                "frame-display {}\n\nUsage:\n  frame-display launch\n      What the SteamVR dashboard entry runs: start the screens (the frame-display\n      service), or close them if they are already open.\n  frame-display connect [MAC] [--width-m M] [--dist M] [--seconds N] [--snapshot FILE.ppm]\n      Show the Mac's displays as screens around you. Finds the Mac on the network\n      (Frame Display must be running on it) unless an address is given.\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).\n  frame-display peek [on|off]\n      Read Room View's state through the SteamVR dashboard bar (Steam's debug port),\n      or switch it on or off. What peek zones use.\n  frame-display space\n      Print the play space you're in as it changes, for 60 s (read-only).\n  frame-display steamwin\n      Print which of Steam's windows are open in VR and where, as it changes, for 60 s\n      (read-only).",
+                "frame-display {}\n\nUsage:\n  frame-display launch\n      What the SteamVR dashboard entry runs: start the screens (the frame-display\n      service), or close them if they are already open.\n  frame-display connect [MAC] [--width-m M] [--dist M] [--seconds N] [--snapshot FILE.ppm]\n      Show the Mac's displays as screens around you. Finds the Mac on the network\n      (Frame Display must be running on it) unless an address is given.\n  frame-display selftest [--size WxH] [--frames N] [--out FILE] [--gpu]\n      Encode a test pattern on the hardware encoder, decode it on the hardware\n      decoder and check the pixels (no VR needed). --out saves a clip for `play`.\n  frame-display play CLIP [--size WxH] [--fps N] [--seconds N] [--width-m M] [--dist M]\n      Show a clip on a SteamVR overlay in front of you (decoder → Vulkan → overlay).\n  frame-display peek [on|off]\n      Read Room View's state through the SteamVR dashboard bar (Steam's debug port),\n      or switch it on or off. What peek zones use.\n  frame-display space\n      Print the play space you're in as it changes, for 60 s (read-only).\n  frame-display eyes\n      Print whether eye tracking works, for 10 s.\n  frame-display steamwin\n      Print which of Steam's windows are open in VR and where, as it changes, for 60 s\n      (read-only).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())
