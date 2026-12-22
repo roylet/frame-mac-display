@@ -40,7 +40,6 @@ pub fn screen_recording_allowed() -> bool {
 
 pub struct OutputIvars {
     encoder: Arc<Encoder>,
-    start: std::time::Instant,
 }
 
 define_class!(
@@ -68,19 +67,14 @@ define_class!(
             let Some(image) = (unsafe { sample.image_buffer() }) else {
                 return;
             };
-            let pts = unsafe { sample.presentation_time_stamp() };
-            let us = self.ivars().start.elapsed().as_micros() as u64;
-            self.ivars().encoder.encode(&image, pts, us);
+            self.ivars().encoder.offer(image);
         }
     }
 );
 
 impl StreamOutput {
     fn new(encoder: Arc<Encoder>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputIvars {
-            encoder,
-            start: std::time::Instant::now(),
-        });
+        let this = Self::alloc().set_ivars(OutputIvars { encoder });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -158,7 +152,7 @@ impl Capture {
             cfg.setHeight(height as usize);
             cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
             cfg.setMinimumFrameInterval(CMTime::new(1, fps as i32));
-            cfg.setQueueDepth(4);
+            cfg.setQueueDepth(5); // the encoder keeps the newest one
             cfg.setShowsCursor(true);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),

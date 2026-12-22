@@ -5,7 +5,9 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -39,10 +41,38 @@ struct Ctx {
     out: UnboundedSender<EncodedFrame>,
 }
 
+/// After the picture stops changing it is encoded again this long after the last change: it
+/// sharpens what a low bitrate left blurry, and if the last change got lost on the way, the
+/// headset notices the gap and asks for a keyframe. Unchanged pictures encode to almost nothing.
+const REFRESH: [Duration; 3] = [
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
+];
+
+/// The newest captured picture.
+struct Latest {
+    image: Option<CFRetained<CVImageBuffer>>,
+    /// Not encoded yet: it came while the link was busy.
+    waiting: bool,
+    /// When it last changed (or was last looked at again), and how often it was refreshed since.
+    changed: Instant,
+    refreshed: usize,
+    encoded: Option<Instant>,
+    last_us: u64,
+}
+
 pub struct Encoder {
     session: CFRetained<VTCompressionSession>,
     ctx: *mut Ctx,
     force_key: AtomicBool,
+    start: Instant,
+    latest: Mutex<Latest>,
+    /// The link is busy: new pictures wait (only the newest is kept).
+    hold: AtomicBool,
+    /// At least this long between frames, in µs.
+    interval_us: AtomicU64,
+    bitrate: AtomicU64,
 }
 
 unsafe impl Send for Encoder {}
@@ -142,14 +172,96 @@ impl Encoder {
             session,
             ctx,
             force_key: AtomicBool::new(true),
+            start: Instant::now(),
+            latest: Mutex::new(Latest {
+                image: None,
+                waiting: false,
+                changed: Instant::now(),
+                refreshed: 0,
+                encoded: None,
+                last_us: 0,
+            }),
+            hold: AtomicBool::new(false),
+            interval_us: AtomicU64::new(0),
+            bitrate: AtomicU64::new(bitrate as u64),
         })
     }
 
+    /// Send a keyframe soon, even if the picture isn't changing.
     pub fn request_keyframe(&self) {
         self.force_key.store(true, Ordering::Relaxed);
     }
 
-    pub fn set_bitrate(&self, bitrate: u32) {
+    /// This screen's share of the link (tiny bitrate changes are ignored).
+    pub fn set_share(&self, share: net::pace::Share) {
+        let us = share.interval.as_micros() as u64;
+        self.interval_us.store(us, Ordering::Relaxed);
+        let old = self.bitrate.load(Ordering::Relaxed);
+        let new = share.bitrate as u64;
+        if new.abs_diff(old) * 20 > old || (new > old && new.is_multiple_of(1_000_000)) {
+            self.bitrate.store(new, Ordering::Relaxed);
+            self.set_bitrate(share.bitrate);
+        }
+    }
+
+    pub fn set_hold(&self, hold: bool) {
+        self.hold.store(hold, Ordering::Relaxed);
+    }
+
+    /// You're looking at this screen now: sharpen it.
+    pub fn looked_at(&self) {
+        let mut l = self.latest.lock().unwrap();
+        l.changed = Instant::now();
+        l.refreshed = 0;
+    }
+
+    /// A new picture (called on the capture queue): encoded now, or once the link has room. If
+    /// another one comes first it replaces this one, so what is sent is always the newest.
+    /// Skipping before the encoder, unlike dropping after it, needs no keyframe.
+    pub fn offer(&self, image: CFRetained<CVImageBuffer>) {
+        let mut l = self.latest.lock().unwrap();
+        l.image = Some(image);
+        l.waiting = true;
+        l.changed = Instant::now();
+        l.refreshed = 0;
+        self.advance(&mut l);
+    }
+
+    /// Send what is waiting, if there's room now (called every few milliseconds).
+    pub fn tick(&self) {
+        self.advance(&mut self.latest.lock().unwrap());
+    }
+
+    fn advance(&self, l: &mut Latest) {
+        let refresh = !l.waiting
+            && REFRESH
+                .get(l.refreshed)
+                .is_some_and(|&d| l.changed.elapsed() >= d);
+        if !(l.waiting || refresh || self.force_key.load(Ordering::Relaxed))
+            || self.hold.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let interval = Duration::from_micros(self.interval_us.load(Ordering::Relaxed));
+        // (a little early is fine: captures come at their own pace)
+        if l.encoded
+            .is_some_and(|t| t.elapsed() + Duration::from_millis(4) < interval)
+        {
+            return;
+        }
+        let Some(image) = l.image.clone() else { return };
+        // timestamps must always go up
+        let us = (self.start.elapsed().as_micros() as u64).max(l.last_us + 1);
+        l.last_us = us;
+        l.encoded = Some(Instant::now());
+        l.waiting = false;
+        if refresh {
+            l.refreshed += 1;
+        }
+        self.encode(&image, unsafe { CMTime::new(us as i64, 1_000_000) }, us);
+    }
+
+    fn set_bitrate(&self, bitrate: u32) {
         unsafe {
             set(
                 &self.session,
@@ -159,8 +271,7 @@ impl Encoder {
         };
     }
 
-    /// Encode one captured frame (called on the capture queue).
-    pub fn encode(&self, image: &CVImageBuffer, pts: CMTime, capture_us: u64) {
+    fn encode(&self, image: &CVImageBuffer, pts: CMTime, capture_us: u64) {
         let props = if self.force_key.swap(false, Ordering::Relaxed) {
             Some(dict(&[(
                 unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame },
